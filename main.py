@@ -175,40 +175,56 @@ async def keep_alive():
 
 
 async def main():
-
     if not TOKEN:
         raise RuntimeError("RUBIKA_TOKEN تنظیم نشده است.")
 
     webhook_url = BASE_URL.rstrip("/") + "/wk"
 
-    print("Registering webhook:", webhook_url)
+    print("BASE_URL:", repr(BASE_URL))
+    print("WEBHOOK_URL:", repr(webhook_url))
+    print("TOKEN exists:", bool(TOKEN))
+    print("TOKEN length:", len(TOKEN) if TOKEN else 0)
 
-    # ثبت وب‌هوک دریافت پیام‌ها
-    result1 = await bot.update_bot_endpoints(
-        url=webhook_url,
-        endpoint_type="ReceiveUpdate"
+    # ابتدا سرور وب‌هوک را اجرا می‌کنیم
+    server_task = asyncio.create_task(
+        bot.start(
+            webhook_url=BASE_URL,
+            webhook_path="/wk",
+            host="0.0.0.0",
+            port=PORT
+        )
     )
-    print("ReceiveUpdate:", result1)
 
-    # ثبت وب‌هوک کلیک دکمه‌ها
-    result2 = await bot.update_bot_endpoints(
-        url=webhook_url,
-        endpoint_type="ReceiveInlineMessage"
-    )
-    print("ReceiveInlineMessage:", result2)
+    # فرصت می‌دهیم سرور بالا بیاید
+    await asyncio.sleep(3)
 
-    # Keep Alive
+    if server_task.done():
+        print("Webhook server stopped unexpectedly.")
+        await server_task
+        return
+
+    print("Webhook server started. Registering endpoints...")
+
+    try:
+        result1 = await bot.update_bot_endpoints(
+            url=webhook_url,
+            endpoint_type="ReceiveUpdate"
+        )
+        print("ReceiveUpdate result:", result1)
+
+        result2 = await bot.update_bot_endpoints(
+            url=webhook_url,
+            endpoint_type="ReceiveInlineMessage"
+        )
+        print("ReceiveInlineMessage result:", result2)
+
+    except Exception as e:
+        print("ENDPOINT REGISTRATION ERROR:", repr(e))
+        raise
+
     asyncio.create_task(keep_alive())
 
-    # اجرای سرور وب‌هوک روی پورت Render
-    print("Starting webhook server on port:", PORT)
-
-    await bot.start(
-        webhook_url=BASE_URL,
-        webhook_path="/wk",
-        host="0.0.0.0",
-        port=PORT
-    )
+    await server_task
 
 
 if __name__ == "__main__":
