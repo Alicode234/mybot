@@ -173,20 +173,36 @@ async def keep_alive():
 
 # ---------------- اجرای ربات ----------------
 
+
 async def main():
 
     if not TOKEN:
         raise RuntimeError("RUBIKA_TOKEN تنظیم نشده است.")
 
-    # ثبت Webhook
-    result = await bot.register_all_endpoints(BASE_URL)
+    webhook_url = BASE_URL.rstrip("/") + "/wk"
 
-    print("Webhook registration:", result)
+    print("Registering webhook:", webhook_url)
+
+    # ثبت وب‌هوک دریافت پیام‌ها
+    result1 = await bot.update_bot_endpoints(
+        url=webhook_url,
+        endpoint_type="ReceiveUpdate"
+    )
+    print("ReceiveUpdate:", result1)
+
+    # ثبت وب‌هوک کلیک دکمه‌ها
+    result2 = await bot.update_bot_endpoints(
+        url=webhook_url,
+        endpoint_type="ReceiveInlineMessage"
+    )
+    print("ReceiveInlineMessage:", result2)
 
     # Keep Alive
     asyncio.create_task(keep_alive())
 
-    # اجرای Webhook
+    # اجرای سرور وب‌هوک روی پورت Render
+    print("Starting webhook server on port:", PORT)
+
     await bot.start(
         webhook_url=BASE_URL,
         webhook_path="/wk",
