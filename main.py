@@ -244,13 +244,7 @@ async def main():
         raise RuntimeError("متغیر BOT_TOKEN در محیط تنظیم نشده است.")
 
     try:
-        # ثبت آدرس وب‌هوک در روبیکا
-        result = await call_method(
-            bot.register_all_endpoints,
-            BASE_URL
-        )
-
-        print("Webhook registration:", result)
+        
 
         # اجرای درخواست دوره‌ای
         asyncio.create_task(keep_alive())
