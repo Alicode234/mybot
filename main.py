@@ -1,7 +1,6 @@
 
 import os
 import asyncio
-import inspect
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,130 +9,74 @@ import jdatetime
 from maxrubika import Bot
 
 
-# ------------------ تنظیمات ------------------
+# ================= تنظیمات =================
 
 TOKEN = os.getenv("BOT_TOKEN")
-BASE_URL = "https://mybot-87vm.onrender.com"
+
+BASE_URL = os.getenv(
+    "RENDER_EXTERNAL_URL",
+    "https://mybot-87vm.onrender.com"
+).strip().rstrip("/")
+
 PORT = int(os.getenv("PORT", "10000"))
 
-IRAN_TZ = ZoneInfo("Asia/Tehran")
+IRAN_TIMEZONE = ZoneInfo("Asia/Tehran")
 
 bot = Bot(TOKEN)
 
-# نگهداری وظیفه ساعت برای هر چت
 clock_tasks = {}
 
 
-# ------------------ ابزارهای کمکی ------------------
-
-async def call_method(method, *args, **kwargs):
-    """پشتیبانی از متدهای همگام و ناهمگام کتابخانه."""
-    result = method(*args, **kwargs)
-
-    if inspect.isawaitable(result):
-        result = await result
-
-    return result
-
-
-def get_message_id(result):
-    """استخراج شناسه پیام از پاسخ ارسال پیام."""
-    if isinstance(result, dict):
-        message_id = result.get("message_id")
-
-        if message_id:
-            return str(message_id)
-
-        data = result.get("data")
-        if isinstance(data, dict):
-            return str(data.get("message_id") or "")
-
-    message_id = getattr(result, "message_id", None)
-
-    if message_id:
-        return str(message_id)
-
-    data = getattr(result, "data", None)
-    if data:
-        return str(getattr(data, "message_id", "") or "")
-
-    return None
-
+# ================= تاریخ و ساعت =================
 
 def iran_now():
-    return datetime.now(IRAN_TZ)
+    return datetime.now(IRAN_TIMEZONE)
 
 
-def get_clock_text():
+def clock_text():
     now = iran_now()
+
     return (
         "🕒 ساعت رسمی ایران\n\n"
-        f"ساعت: {now.strftime('%H:%M:%S')}"
+        f"⏰ {now.strftime('%H:%M:%S')}"
     )
 
 
-def get_date_text():
+def date_text():
     now = iran_now()
-    jalali_date = jdatetime.date.fromgregorian(date=now.date())
+
+    jalali = jdatetime.date.fromgregorian(
+        date=now.date()
+    )
 
     weekdays = [
-        "دوشنبه", "سه‌شنبه", "چهارشنبه",
-        "پنجشنبه", "جمعه", "شنبه", "یکشنبه"
+        "دوشنبه",
+        "سه‌شنبه",
+        "چهارشنبه",
+        "پنجشنبه",
+        "جمعه",
+        "شنبه",
+        "یکشنبه"
     ]
-
-    weekday = weekdays[now.weekday()]
 
     return (
         "📅 تاریخ امروز\n\n"
-        f"{weekday}\n"
-        f"{jalali_date.strftime('%Y/%m/%d')}"
+        f"روز: {weekdays[now.weekday()]}\n"
+        f"تاریخ: {jalali.strftime('%Y/%m/%d')}"
     )
 
 
-# ------------------ دکمه‌ها ------------------
+# ================= دکمه‌ها =================
 
-INLINE_KEYPAD = {
-    "rows": [
-        {
-            "buttons": [
-                {
-                    "id": "clock",
-                    "type": "Simple",
-                    "button_text": "🕒 ساعت"
-                },
-                {
-                    "id": "date",
-                    "type": "Simple",
-                    "button_text": "📅 تاریخ"
-                }
-            ]
-        }
+KEYBOARD = [
+    [
+        ("🕒 ساعت", "clock"),
+        ("📅 تاریخ", "date")
     ]
-}
+]
 
 
-# ------------------ مدیریت ساعت زنده ------------------
-
-async def clock_updater(chat_id, message_id):
-    try:
-        while True:
-            text = get_clock_text()
-
-            await call_method(
-                bot.edit_message,
-                chat_id,
-                message_id,
-                text
-            )
-
-            await asyncio.sleep(1)
-
-    except asyncio.CancelledError:
-        pass
-
-    except Exception as error:
-        print(f"Clock update error: {error}")
-
+# ================= ابزارها =================
 
 def stop_clock(chat_id):
     task = clock_tasks.pop(chat_id, None)
@@ -142,126 +85,173 @@ def stop_clock(chat_id):
         task.cancel()
 
 
-# ------------------ دریافت پیام‌ها و کلیک‌ها ------------------
+def extract_message_id(result):
+    if isinstance(result, dict):
+        if result.get("message_id"):
+            return str(result["message_id"])
 
-@bot.on_message()
-async def handle_message(bot_instance, event):
+        data = result.get("data")
+
+        if isinstance(data, dict):
+            if data.get("message_id"):
+                return str(data["message_id"])
+
+    message_id = getattr(result, "message_id", None)
+
+    if message_id:
+        return str(message_id)
+
+    data = getattr(result, "data", None)
+
+    if data:
+        message_id = getattr(data, "message_id", None)
+
+        if message_id:
+            return str(message_id)
+
+    return None
+
+
+# ================= دستور start =================
+
+@bot.on_command("start")
+async def start_handler(bot, event):
+
+    chat_id = event.chat_id
+
+    stop_clock(chat_id)
+
+    result = await bot.send_message(
+        chat_id=chat_id,
+        text="سلام! خوش اومدی 🌹\n\nیکی از گزینه‌های زیر رو انتخاب کن:",
+        inline_keypad=KEYBOARD
+    )
+
+    message_id = extract_message_id(result)
+
+    print("Start message result:", result)
+    print("Message ID:", message_id)
+
+    if not message_id:
+        print("خطا: شناسه پیام از پاسخ ارسال استخراج نشد.")
+
+
+# ================= ساعت زنده =================
+
+async def update_clock(chat_id, message_id):
 
     try:
-        chat_id = event.chat_id
-        text = event.text or ""
+        while True:
 
-        # دستور شروع
-        if text.strip().split()[0] == "/start" if text.strip() else False:
-
-            stop_clock(chat_id)
-
-            result = await call_method(
-                bot.send_message,
-                chat_id=chat_id,
-                text="سلام! خوش اومدی 🌹\n\nیکی از گزینه‌های زیر رو انتخاب کن:",
-                inline_keypad=INLINE_KEYPAD
-            )
-
-            message_id = get_message_id(result)
-
-            if not message_id:
-                print("Could not extract message_id:", result)
-
-            return
-
-        # دریافت شناسه دکمه شیشه‌ای
-        button_id = (
-            getattr(event, "callback_button_id", None)
-            or getattr(event, "button_id", None)
-        )
-
-        message_id = (
-            getattr(event, "msg_id", None)
-            or getattr(event, "message_id", None)
-        )
-
-        if not button_id or not message_id:
-            return
-
-        message_id = str(message_id)
-
-        # دکمه ساعت
-        if button_id == "clock":
-
-            stop_clock(chat_id)
-
-            await call_method(
-                bot.edit_message,
+            await bot.edit_message(
                 chat_id,
                 message_id,
-                get_clock_text()
+                clock_text()
             )
 
-            clock_tasks[chat_id] = asyncio.create_task(
-                clock_updater(chat_id, message_id)
-            )
+            await asyncio.sleep(1)
 
-        # دکمه تاریخ
-        elif button_id == "date":
-
-            stop_clock(chat_id)
-
-            await call_method(
-                bot.edit_message,
-                chat_id,
-                message_id,
-                get_date_text()
-            )
+    except asyncio.CancelledError:
+        pass
 
     except Exception as error:
-        print(f"Handler error: {error}")
+        print("Clock error:", repr(error))
 
 
-# ------------------ Keep Alive ------------------
+# ================= کلیک دکمه‌ها =================
+
+@bot.on_callback()
+async def callback_handler(bot, event):
+
+    chat_id = event.chat_id
+    message_id = event.msg_id
+
+    button_id = (
+        event.callback_button_id
+        or event.button_id
+    )
+
+    print(
+        "Callback:",
+        "chat_id =", chat_id,
+        "message_id =", message_id,
+        "button_id =", button_id
+    )
+
+    if not message_id or not button_id:
+        return
+
+    message_id = str(message_id)
+
+    # انتخاب ساعت
+    if button_id == "clock":
+
+        stop_clock(chat_id)
+
+        await bot.edit_message(
+            chat_id,
+            message_id,
+            clock_text()
+        )
+
+        clock_tasks[chat_id] = asyncio.create_task(
+            update_clock(chat_id, message_id)
+        )
+
+    # انتخاب تاریخ
+    elif button_id == "date":
+
+        stop_clock(chat_id)
+
+        await bot.edit_message(
+            chat_id,
+            message_id,
+            date_text()
+        )
+
+
+# ================= Keep Alive =================
 
 async def keep_alive():
-    """درخواست دوره‌ای به آدرس سرویس."""
+
     timeout = aiohttp.ClientTimeout(total=20)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
+
         while True:
+
             await asyncio.sleep(600)
 
             try:
                 async with session.get(BASE_URL) as response:
-                    print("Keep-alive status:", response.status)
+                    print("Keep Alive:", response.status)
 
             except Exception as error:
-                print("Keep-alive error:", error)
+                print("Keep Alive Error:", repr(error))
 
 
-# ------------------ اجرای اصلی ------------------
+# ================= اجرای ربات =================
 
 async def main():
 
     if not TOKEN:
-        raise RuntimeError("متغیر BOT_TOKEN در محیط تنظیم نشده است.")
-
-    try:
-        
-
-        # اجرای درخواست دوره‌ای
-        asyncio.create_task(keep_alive())
-
-        # اجرای سرور وب‌هوک خود MAXRubika
-        print(f"Bot starting on port {PORT}...")
-
-        await bot.start(
-            webhook_url=BASE_URL,
-            webhook_path="/wk",
-            host="0.0.0.0",
-            port=PORT
+        raise RuntimeError(
+            "متغیر BOT_TOKEN در Render تنظیم نشده است."
         )
 
-    except Exception as error:
-        print("Main error:", error)
-        raise
+    print("MAXRubika Webhook Bot")
+    print("BASE_URL:", repr(BASE_URL))
+    print("Webhook URL:", BASE_URL + "/wk")
+    print("PORT:", PORT)
+
+    asyncio.create_task(keep_alive())
+
+    await bot.start(
+        webhook_url=BASE_URL,
+        webhook_path="/wk",
+        host="0.0.0.0",
+        port=PORT
+    )
 
 
 if __name__ == "__main__":
