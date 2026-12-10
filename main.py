@@ -88,7 +88,7 @@ def seconds_to_next(period: float, offset: float = 0.3) -> float:
     return period - (time.time() % period) + offset
 
 
-# ═════════════════════════════ بخش ۱: سلف شاد ═════════════════════════════
+# ═════════════════════════════ بخش ۱: سلف روبیکا ═════════════════════════════
 _TRACK_KEYS = ("file_id", "dc_id", "access_hash_rec", "mime", "file_name", "size",
                "type", "time", "music_performer", "width", "height", "is_spoil", "is_round")
 _REQUIRED = ("file_id", "dc_id", "access_hash_rec", "mime", "size")
@@ -133,9 +133,9 @@ class ProfileClock:
         self.last = None
 
     async def _connect(self):
-        self.client = Shad(string_session=SHAD_STRING_SESSION, password=SHAD_PASSWORD, show_welcome=False)
+        self.client = Messenger(string_session=RUBIKA_STRING_SESSION, password=RUBIKA_PASSWORD, show_welcome=False)
         await self.client.start()
-        log.info("[self] به شاد وصل شد")
+        log.info("[self] به روبیکا وصل شد")
 
     async def _load(self):
         res = await self.client.get_saved_music_playlist("me")
@@ -287,10 +287,10 @@ async def main():
         raise SystemExit("WEBHOOK_URL (یا RENDER_EXTERNAL_URL) تنظیم نشده است.")
 
     tasks = []
-    if SHAD_STRING_SESSION:
+    if RUBIKA_STRING_SESSION:
         tasks.append(asyncio.create_task(ProfileClock().run()))
     else:
-        log.warning("SHAD_STRING_SESSION خالی است؛ بخش سلف اجرا نمی‌شود.")
+        log.warning("RUBIKA_STRING_SESSION خالی است؛ بخش سلف اجرا نمی‌شود.")
     tasks.append(asyncio.create_task(keep_alive(WEBHOOK_BASE + WEBHOOK_PATH)))
 
     try:
