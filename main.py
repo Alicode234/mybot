@@ -243,7 +243,7 @@ async def live_loop(chat_id: str, message_id: str, mode: str):
             live.pop(key, None)
 
 
-@bot.on_command("start")
+@bot.on_new_message()
 async def on_start(bot, event):
     await bot.send_message(chat_id=event.chat_id, text=WELCOME, inline_keypad=KEYPAD)
 
