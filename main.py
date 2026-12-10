@@ -23,7 +23,9 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
+from aiohttp import web
 from maxrubika import Bot, Messenger
+from maxrubika.bot.exceptions import InvalidToken
 
 try:
     from zoneinfo import ZoneInfo
@@ -33,6 +35,9 @@ except Exception:  # ایران ساعت تابستانی ندارد؛ آفست 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("clock")
+# کتابخانه کلید سشن را در سطح INFO چاپ می‌کند؛ پس ساکتش کن
+logging.getLogger("maxrubika").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RUBIKA_STRING_SESSION = os.getenv("RUBIKA_STRING_SESSION", "")
@@ -281,6 +286,48 @@ async def keep_alive(url: str):
             await asyncio.sleep(KEEPALIVE_SECONDS)
 
 
+
+# ═══════════ وبهوک: اول سرور بالا می‌آید، بعد ثبت در روبیکا (با تلاش مجدد) ═══════════
+_SUBS = ("", "/receiveUpdate", "/receiveInlineMessage", "/receiveQuery", "/getSelectionItem", "/searchSelectionItems")
+_TYPES = ("ReceiveUpdate", "ReceiveInlineMessage", "ReceiveQuery", "GetSelectionItem", "SearchSelectionItems")
+
+
+async def register_endpoints(full_url: str):
+    pending, delay = list(_TYPES), 5
+    while pending:
+        for t in list(pending):
+            try:
+                await bot.update_bot_endpoints(full_url, t)
+                pending.remove(t)
+                log.info("[webhook] ثبت شد: %s -> %s", t, full_url)
+            except InvalidToken:
+                raise
+            except Exception as e:
+                log.warning("[webhook] ثبت %s روی %s ناموفق: %r", t, full_url, e)
+        if pending:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 120)
+
+
+async def run_webhook():
+    base = WEBHOOK_PATH.rstrip("/")
+    app = web.Application()
+    for sub in _SUBS:
+        app.router.add_post(f"{base}{sub}", bot._handle_webhook)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("[webhook] سرور روی پورت %s بالا آمد", PORT)
+    await bot._registry.fire_startup()
+    reg = asyncio.create_task(register_endpoints(WEBHOOK_BASE + base))
+    try:
+        await asyncio.Event().wait()
+    finally:
+        reg.cancel()
+        await runner.cleanup()
+        await bot._registry.fire_shutdown()
+        await bot.close()
+
 # ═════════════════════════════════ اجرا ═════════════════════════════════
 async def main():
     if not WEBHOOK_BASE:
@@ -294,7 +341,7 @@ async def main():
     tasks.append(asyncio.create_task(keep_alive(WEBHOOK_BASE + WEBHOOK_PATH)))
 
     try:
-        await bot.start(webhook_url=WEBHOOK_BASE, webhook_path=WEBHOOK_PATH, host="0.0.0.0", port=PORT)
+        await run_webhook()
     finally:
         for t in tasks:
             t.cancel()
