@@ -1,356 +1,424 @@
 # -*- coding: utf-8 -*-
 """
-ترکیبی مکس‌روبیکا (یک پروسه، دو بخش کاملاً مستقل):
-  ۱) سلف روبیکا  : ساعت (HH:MM) و تاریخ شمسی (YYYY/MM/DD) روی موسیقی پروفایل، هر دقیقه
-  ۲) بات روبیکا: /start + دو دکمه شیشه‌ای (تاریخ / ساعت) با پیام زنده  (وبهوک)
-  ۳) کیپ‌الایو  : هر ۱۰ دقیقه یک درخواست به آدرس وبهوک خودِ پروژه (رندر رایگان نخوابد)
+سلف تلگرام (Telethon) برای رندر رایگان
+  ۱) تقلید فعالیت پیوی (تایپ، ضبط ویس، آپلود و ...)
+  ۲) فرمت خودکار پیام‌های خروجی (بولد، نقل‌قول و ...)
+  ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror)
+  ۴) بیدار نگه داشتن رندر (سرور کوچک + پینگ هر ۱۰ دقیقه)
 
-متغیرهای محیطی (Environment در رندر):
-  BOT_TOKEN             توکن بات روبیکا                 (الزامی)
-  RUBIKA_STRING_SESSION   استرینگ‌سشن اکانت روبیکا            (برای بخش سلف)
-  RUBIKA_PASSWORD         رمز استرینگ‌سشن، اگر گذاشتی      (اختیاری)
-  TRACK_INDEX           شماره موسیقی در پلی‌لیست، از ۰    (پیش‌فرض ۰)
-  WEBHOOK_URL           آدرس عمومی سرویس؛ در رندر خودکار از RENDER_EXTERNAL_URL پر می‌شود
-  WEBHOOK_PATH          مسیر وبهوک (پیش‌فرض /wk)
-  PORT                  رندر خودش می‌گذارد
-  KEEPALIVE_SECONDS     پیش‌فرض 600
+متغیرهای محیطی:
+  TG_API_ID, TG_API_HASH   از my.telegram.org
+  TG_STRING_SESSION        خروجی get_session.py   (محرمانه!)
+  PORT                     رندر خودش می‌گذارد
+  RENDER_EXTERNAL_URL      رندر خودش می‌گذارد (یا KEEPALIVE_URL)
+  KEEPALIVE_SECONDS        پیش‌فرض 600
+تنظیمات پنل داخل خود Saved Messages ذخیره می‌شود (با ری‌استارت رندر از بین نمی‌رود).
 """
 import asyncio
+import copy
+import json
 import logging
 import os
 import time
-from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
-from maxrubika import Bot, Messenger
-from maxrubika.bot.exceptions import InvalidToken
-
-try:
-    from zoneinfo import ZoneInfo
-    TZ = ZoneInfo("Asia/Tehran")
-except Exception:  # ایران ساعت تابستانی ندارد؛ آفست ثابت ۳:۳۰+
-    TZ = timezone(timedelta(hours=3, minutes=30))
+from telethon import TelegramClient, errors, events, functions, types
+from telethon.sessions import StringSession
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("clock")
-# کتابخانه کلید سشن را در سطح INFO چاپ می‌کند؛ پس ساکتش کن
-logging.getLogger("maxrubika").setLevel(logging.WARNING)
+logging.getLogger("telethon").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+log = logging.getLogger("self")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-RUBIKA_STRING_SESSION = os.getenv("RUBIKA_STRING_SESSION", "")
-RUBIKA_PASSWORD = os.getenv("RUBIKA_PASSWORD") or None
-TRACK_INDEX = int(os.getenv("TRACK_INDEX", "0"))
+API_ID = int(os.getenv("TG_API_ID", "0") or 0)
+API_HASH = os.getenv("TG_API_HASH", "")
+STRING_SESSION = os.getenv("TG_STRING_SESSION", "")
 PORT = int(os.getenv("PORT", "8080"))
-WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/wk")
-WEBHOOK_BASE = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+PUBLIC_URL = (os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 KEEPALIVE_SECONDS = int(os.getenv("KEEPALIVE_SECONDS", "600"))
-MAX_LIVE = int(os.getenv("MAX_LIVE", "100"))  # سقف پیام‌های زنده هم‌زمان
+
+# ───────────────────────────── تنظیمات ─────────────────────────────
+CFG_TAG = "#selfcfg"
+FMT_KEYS = ("bold", "italic", "underline", "strike", "mono", "spoiler", "quote")
+FMT_FA = {"bold": "بولد", "italic": "ایتالیک", "underline": "زیرخط", "strike": "خط‌خورده",
+          "mono": "مونواسپیس", "spoiler": "اسپویلر", "quote": "نقل‌قول"}
+FMT_ALIAS = {"b": "bold", "i": "italic", "u": "underline", "s": "strike", "m": "mono", "code": "mono",
+             "sp": "spoiler", "q": "quote"}
+DEFAULTS = {
+    "fmt": {"on": False, "bold": False, "italic": False, "underline": False, "strike": False,
+            "mono": False, "spoiler": False, "quote": True},
+    "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
+}
+ON = {"on", "1", "روشن", "true"}
+OFF = {"off", "0", "خاموش", "false"}
 
 
-# ───────────────────────── ابزار زمان و تقویم شمسی ─────────────────────────
-def now_tehran() -> datetime:
-    return datetime.now(TZ)
+def merge(base: dict, new: dict) -> dict:
+    for k, v in new.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict) and base[k]:
+            merge(base[k], v)
+        elif k in base:  # دیکشنری خالی (لیست سفید/سیاه) آزاد است و کامل جایگزین می‌شود
+            base[k] = v
+    return base
 
 
-def gregorian_to_jalali(gy: int, gm: int, gd: int):
-    g_d_m = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
-    if gy > 1600:
-        jy, gy = 979, gy - 1600
+class Store:
+    """تنظیمات را داخل یک پیام #selfcfg در Saved Messages نگه می‌دارد."""
+
+    def __init__(self, client):
+        self.client = client
+        self.data = copy.deepcopy(DEFAULTS)
+        self.msg_id = None
+
+    async def load(self):
+        async for m in self.client.iter_messages("me", search=CFG_TAG, limit=10):
+            if m.out and (m.raw_text or "").startswith(CFG_TAG):
+                try:
+                    merge(self.data, json.loads(m.raw_text[len(CFG_TAG):].strip()))
+                    self.msg_id = m.id
+                    log.info("تنظیمات از Saved Messages خوانده شد")
+                    return
+                except Exception:
+                    continue
+        await self.save()
+
+    async def save(self):
+        text = CFG_TAG + "\n" + json.dumps(self.data, ensure_ascii=False)
+        if self.msg_id:
+            try:
+                await self.client.edit_message("me", self.msg_id, text)
+                return
+            except errors.MessageNotModifiedError:
+                return
+            except Exception as e:
+                log.warning("ویرایش پیام تنظیمات ناموفق: %r", e)
+        m = await self.client.send_message("me", text)
+        self.msg_id = m.id
+
+
+# ───────────────────────────── فرمت خودکار ─────────────────────────────
+_USER_FORMAT_ENTITIES = (
+    types.MessageEntityBold, types.MessageEntityItalic, types.MessageEntityUnderline,
+    types.MessageEntityStrike, types.MessageEntitySpoiler, types.MessageEntityCode,
+    types.MessageEntityPre, types.MessageEntityBlockquote, types.MessageEntityTextUrl,
+    types.MessageEntityMentionName, types.InputMessageEntityMentionName,
+    types.MessageEntityCustomEmoji,
+)
+
+
+def utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def build_entities(text: str, fmt: dict, existing):
+    n = utf16_len(text)
+    if fmt["mono"]:
+        # کد نمی‌تواند چیز دیگری را داخل خودش داشته باشد؛ فقط کد (+ نقل‌قول دور آن)
+        out = [types.MessageEntityPre(0, n, "") if "\n" in text else types.MessageEntityCode(0, n)]
     else:
-        jy, gy = 0, gy - 621
-    gy2 = gy + 1 if gm > 2 else gy
-    days = (365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
-            - 80 + gd + g_d_m[gm - 1])
-    jy += 33 * (days // 12053)
-    days %= 12053
-    jy += 4 * (days // 1461)
-    days %= 1461
-    if days > 365:
-        jy += (days - 1) // 365
-        days = (days - 1) % 365
-    if days < 186:
-        jm, jd = 1 + days // 31, 1 + days % 31
-    else:
-        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
-    return jy, jm, jd
-
-
-MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
-          "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
-WEEKDAYS = ("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه")  # weekday(): دوشنبه=0
-
-
-def jalali_str(dt: datetime) -> str:
-    jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
-    return f"{jy:04d}/{jm:02d}/{jd:02d}"
-
-
-def seconds_to_next(period: float, offset: float = 0.3) -> float:
-    """فاصله تا مرز بعدیِ period ثانیه (بر اساس ساعت دیواری، نه شمارنده)؛ مقاوم در برابر نوسان."""
-    return period - (time.time() % period) + offset
-
-
-# ═════════════════════════════ بخش ۱: سلف روبیکا ═════════════════════════════
-_TRACK_KEYS = ("file_id", "dc_id", "access_hash_rec", "mime", "file_name", "size",
-               "type", "time", "music_performer", "width", "height", "is_spoil", "is_round")
-_REQUIRED = ("file_id", "dc_id", "access_hash_rec", "mime", "size")
-
-
-def collect_tracks(node, out=None):
-    """هر دیکشنری که file_id و access_hash_rec دارد یک موسیقی است."""
-    out = [] if out is None else out
-    if isinstance(node, dict):
-        if "file_id" in node and "access_hash_rec" in node:
-            out.append(node)
-        else:
-            for v in node.values():
-                collect_tracks(v, out)
-    elif isinstance(node, (list, tuple)):
-        for v in node:
-            collect_tracks(v, out)
+        out = list(existing or [])  # لینک/منشن/هشتگ خودکار حفظ می‌شود
+        for key, cls in (("bold", types.MessageEntityBold), ("italic", types.MessageEntityItalic),
+                         ("underline", types.MessageEntityUnderline), ("strike", types.MessageEntityStrike),
+                         ("spoiler", types.MessageEntitySpoiler)):
+            if fmt[key]:
+                out.append(cls(0, n))
+    if fmt["quote"]:
+        out.append(types.MessageEntityBlockquote(0, n))
     return out
 
 
-def normalize_track(t: dict) -> dict:
-    miss = [k for k in _REQUIRED if k not in t]
-    if miss:
-        raise ValueError(f"فیلدهای لازم موسیقی پیدا نشد: {miss}")
-    item = {k: t[k] for k in _TRACK_KEYS if k in t}
-    item.setdefault("type", "Music")
-    item.setdefault("time", 1)
-    item.setdefault("width", 0)
-    item.setdefault("height", 0)
-    item.setdefault("is_spoil", False)
-    item.setdefault("is_round", False)
-    item.setdefault("file_name", "")
-    item.setdefault("music_performer", "")
-    return item
-
-
-class ProfileClock:
-    def __init__(self):
-        self.client = None
-        self.tracks = []
-        self.target_file_id = None
-        self.last = None
-
-    async def _connect(self):
-        self.client = Messenger(string_session=RUBIKA_STRING_SESSION, password=RUBIKA_PASSWORD, show_welcome=False)
-        await self.client.start()
-        log.info("[self] به روبیکا وصل شد")
-
-    async def _load(self):
-        res = await self.client.get_saved_music_playlist("me")
-        data = res.to_dict() if hasattr(res, "to_dict") else res
-        tracks = [normalize_track(t) for t in collect_tracks(data)]
-        if not tracks:
-            raise RuntimeError("پلی‌لیست پروفایل خالی است؛ اول یک موسیقی در پروفایل آپلود کن.")
-        idx = TRACK_INDEX if TRACK_INDEX < len(tracks) else 0
-        if self.target_file_id:  # اگر ترتیب عوض شده بود، همان موسیقی قبلی را پیدا کن
-            for i, t in enumerate(tracks):
-                if t["file_id"] == self.target_file_id:
-                    idx = i
-                    break
-        self.target_file_id = tracks[idx]["file_id"]
-        self.tracks = tracks
-        log.info("[self] %d موسیقی در پلی‌لیست؛ هدف: شماره %d", len(tracks), idx)
-
-    async def _push(self, name: str, performer: str):
-        payload = []
-        for t in self.tracks:
-            item = dict(t)
-            if item["file_id"] == self.target_file_id:
-                item["file_name"] = name
-                item["music_performer"] = performer
-            payload.append(item)
-        # نکته: این متد کل پلی‌لیست را جایگزین می‌کند، پس بقیهٔ موسیقی‌ها هم همراه فرستاده می‌شوند.
-        await self.client.set_saved_music_playlist(file_inlines=payload)
-        for t in self.tracks:
-            if t["file_id"] == self.target_file_id:
-                t["file_name"], t["music_performer"] = name, performer
-
-    async def run(self):
-        backoff = 5
-        while True:
-            try:
-                if self.client is None:
-                    await self._connect()
-                if not self.tracks:
-                    await self._load()
-                while True:
-                    now = now_tehran()
-                    cur = (now.strftime("%H:%M"), jalali_str(now))
-                    if cur != self.last:
-                        await self._push(*cur)
-                        self.last = cur
-                        log.info("[self] آپدیت شد: %s | %s", *cur)
-                    backoff = 5
-                    await asyncio.sleep(seconds_to_next(60))
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log.error("[self] خطا: %r — تلاش دوباره تا %ds دیگر", e, backoff)
-                self.tracks = []  # دفعهٔ بعد پلی‌لیست از نو خوانده می‌شود
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 120)
-
-
-# ═════════════════════════════ بخش ۲: بات روبیکا ═════════════════════════════
-if not Bot.TOKEN_PATTERN.match(BOT_TOKEN.strip()):
-    # بدون این چک، کتابخانه روی سرور منتظر ورودی کنسول می‌ماند و پروژه بالا نمی‌آید
-    raise SystemExit("BOT_TOKEN تنظیم نشده یا فرمتش اشتباه است.")
-bot = Bot(BOT_TOKEN.strip(), show_welcome=False)
-
-KEYPAD = [[("📅 تاریخ", "date"), ("⏰ ساعت", "time")]]
-WELCOME = "👋 خوش آمدید!\n\nیکی از گزینه‌ها را انتخاب کنید:"
-
-
-def render(mode: str) -> str:
-    now = now_tehran()
-    if mode == "time":
-        return f"⏰ ساعت (به وقت ایران)\n\n{now:%H:%M:%S}"
-    jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
-    return (f"📅 تاریخ امروز\n\n{WEEKDAYS[now.weekday()]} {jd} {MONTHS[jm - 1]} {jy}\n"
-            f"{jy:04d}/{jm:02d}/{jd:02d}")
-
-
-# (chat_id, message_id) -> (mode, task)
-live: "OrderedDict[tuple, tuple]" = OrderedDict()
-
-
-async def live_loop(chat_id: str, message_id: str, mode: str):
-    last, fails = None, 0
-    try:
-        while True:
-            text = render(mode)
-            if text != last:
-                try:
-                    await bot.edit_message(chat_id, message_id, text)
-                    last, fails = text, 0
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    fails += 1
-                    log.warning("[bot] ویرایش ناموفق (%d): %r", fails, e)
-                    if fails >= 8:  # مثلاً پیام پاک شده
-                        return
-                    await asyncio.sleep(min(2 * fails, 10))
-                    continue
-            # ساعت: هر ثانیه | تاریخ: تا نیمه‌شب (حداکثر ۳۰ ثانیه برای ایمنی)
-            await asyncio.sleep(seconds_to_next(1, 0.05) if mode == "time" else min(seconds_to_next(30), 30))
-    finally:
-        key = (chat_id, message_id)
-        cur = live.get(key)
-        if cur and cur[1] is asyncio.current_task():
-            live.pop(key, None)
-
-
-@bot.on_command("start")
-async def on_start(bot, event):
-    await bot.send_message(chat_id=event.chat_id, text=WELCOME, inline_keypad=KEYPAD)
-
-
-@bot.on_callback()
-async def on_button(bot, event):
-    mode = event.button_id
-    if mode not in ("date", "time"):
+async def format_outgoing(client, my_id: int, store: Store, chat_id: int, msg):
+    fmt = store.data["fmt"]
+    if not fmt["on"] or not any(fmt[k] for k in FMT_KEYS):
         return
-    key = (event.chat_id, str(event.message_id))
-    old = live.get(key)
-    if old and old[0] == mode and not old[1].done():
-        return  # همین حالت از قبل زنده است
-    if old:
-        old[1].cancel()
-    while len(live) >= MAX_LIVE:  # قدیمی‌ترین را آزاد کن
-        _, (_, t) = live.popitem(last=False)
-        t.cancel()
-    task = asyncio.create_task(live_loop(key[0], key[1], mode))
-    live[key] = (mode, task)
+    if chat_id == my_id:  # Saved Messages = پنل؛ دست نمی‌زنیم
+        return
+    text = msg.raw_text
+    if not text or msg.fwd_from or getattr(msg, "via_bot_id", None):
+        return
+    existing = msg.entities or []
+    if any(isinstance(e, _USER_FORMAT_ENTITIES) for e in existing):
+        return  # خودت فرمت داده‌ای
+    ents = build_entities(text, fmt, existing)
+    for attempt in range(2):
+        try:
+            await client.edit_message(
+                chat_id, msg.id, text, formatting_entities=ents,
+                link_preview=isinstance(msg.media, types.MessageMediaWebPage))
+            return
+        except errors.FloodWaitError as e:
+            await asyncio.sleep(min(e.seconds + 1, 60))
+        except errors.MessageNotModifiedError:
+            return
+        except Exception as e:
+            log.warning("فرمت پیام ناموفق: %r", e)
+            return
 
 
-# ═════════════════════════════ بخش ۳: کیپ‌الایو ═════════════════════════════
-async def keep_alive(url: str):
+# ───────────────────────────── تقلید فعالیت ─────────────────────────────
+_PROGRESS = (types.SendMessageUploadAudioAction, types.SendMessageUploadVideoAction,
+             types.SendMessageUploadPhotoAction, types.SendMessageUploadDocumentAction,
+             types.SendMessageUploadRoundAction)
+_PLAIN = (types.SendMessageTypingAction, types.SendMessageRecordAudioAction,
+          types.SendMessageRecordVideoAction, types.SendMessageRecordRoundAction,
+          types.SendMessageGamePlayAction, types.SendMessageChooseContactAction,
+          types.SendMessageGeoLocationAction, types.SendMessageChooseStickerAction)
+
+
+def clone_action(a):
+    if isinstance(a, _PROGRESS):
+        return type(a)(progress=0)
+    if isinstance(a, _PLAIN):
+        return type(a)()
+    return None
+
+
+class Mimic:
+    HOLD = 7.0      # بعد از آخرین خبر از طرف مقابل، این‌قدر ادامه می‌دهیم
+    REFRESH = 4.0   # تلگرام هر فعالیت را چند ثانیه نشان می‌دهد؛ پس تازه‌اش می‌کنیم
+
+    def __init__(self, client, store: Store, my_id: int):
+        self.client, self.store, self.my_id = client, store, my_id
+        self.state = {}  # user_id -> {"action", "deadline", "peer", "task"}
+
+    def allowed(self, uid: int) -> bool:
+        m = self.store.data["mirror"]
+        if not m["on"] or uid == self.my_id:
+            return False
+        if m["mode"] == "only":
+            return str(uid) in m["allow"]
+        return str(uid) not in m["deny"]
+
+    async def _send(self, peer, action):
+        try:
+            await self.client(functions.messages.SetTypingRequest(peer=peer, action=action))
+            return True
+        except errors.FloodWaitError as e:
+            await asyncio.sleep(min(e.seconds + 1, 30))
+        except Exception as e:
+            log.warning("ارسال فعالیت ناموفق: %r", e)
+        return False
+
+    async def on_action(self, uid: int, peer, action):
+        if isinstance(action, types.SendMessageCancelAction):
+            await self.stop(uid)
+            return
+        act = clone_action(action)
+        if act is None or not self.allowed(uid):
+            return
+        now = time.monotonic()
+        st = self.state.get(uid)
+        if st:
+            changed = type(st["action"]) is not type(act)
+            st.update(action=act, deadline=now + self.HOLD)
+            if changed:
+                await self._send(st["peer"], act)
+            return
+        st = {"action": act, "deadline": now + self.HOLD, "peer": peer}
+        st["task"] = asyncio.create_task(self._run(uid, st))
+        self.state[uid] = st
+
+    async def _run(self, uid, st):
+        try:
+            while time.monotonic() < st["deadline"]:
+                await self._send(st["peer"], st["action"])
+                await asyncio.sleep(self.REFRESH)
+            await self._send(st["peer"], types.SendMessageCancelAction())
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.state.get(uid) is st:
+                self.state.pop(uid, None)
+
+    async def stop(self, uid: int):
+        st = self.state.pop(uid, None)
+        if st:
+            st["task"].cancel()
+            await self._send(st["peer"], types.SendMessageCancelAction())
+
+    async def stop_all(self):
+        for uid in list(self.state):
+            await self.stop(uid)
+
+
+# ───────────────────────────── پنل (Saved Messages) ─────────────────────────────
+HELP = (
+    "دستورها (فقط همین‌جا، Saved Messages):\n"
+    ".panel  ← نمایش وضعیت\n"
+    ".fmt on|off  ← کل فرمت خودکار\n"
+    ".fmt <نوع> on|off  ← bold / italic / underline / strike / mono / spoiler / quote\n"
+    ".mirror on|off  ← تقلید فعالیت\n"
+    ".mirror mode all|only  ← all: همه به‌جز سیاه | only: فقط سفید\n"
+    ".mirror allow <@یوزرنیم یا آیدی>  ← افزودن به لیست سفید\n"
+    ".mirror deny <@یوزرنیم یا آیدی>  ← افزودن به لیست سیاه\n"
+    ".mirror rm <@یوزرنیم یا آیدی>  ← حذف از هر دو لیست\n"
+    "نکته: مونواسپیس با بقیهٔ استایل‌ها ترکیب نمی‌شود (فقط نقل‌قول کنارش کار می‌کند)."
+)
+
+
+def _flag(v) -> str:
+    return "✅" if v else "❌"
+
+
+def _names(d: dict) -> str:
+    return "، ".join(f"{v} ({k})" for k, v in d.items()) or "—"
+
+
+def render_panel(data: dict) -> str:
+    f, m = data["fmt"], data["mirror"]
+    styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
+    mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
+    return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
+            f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{HELP}")
+
+
+async def resolve_person(client, arg: str):
+    arg = arg.strip()
+    try:
+        ent = await client.get_entity(int(arg) if arg.lstrip("-").isdigit() else arg)
+        if not isinstance(ent, types.User):
+            return None, None
+        name = " ".join(x for x in (ent.first_name, ent.last_name) if x) or (ent.username or str(ent.id))
+        return ent.id, name
+    except Exception:
+        if arg.lstrip("-").isdigit():
+            return int(arg), "؟"
+        return None, None
+
+
+async def handle_command(client, store: Store, mimic: Mimic, text: str) -> str:
+    parts = text.strip().split()
+    cmd = parts[0].lower()
+    args = [p.lower() for p in parts[1:]]
+    data = store.data
+    if cmd in (".panel", ".help"):
+        return render_panel(data)
+
+    if cmd == ".fmt":
+        if len(args) == 1 and args[0] in ON | OFF:
+            data["fmt"]["on"] = args[0] in ON
+        elif len(args) == 2 and args[1] in ON | OFF:
+            key = FMT_ALIAS.get(args[0], args[0])
+            if key not in FMT_KEYS:
+                return "نوع نامعتبر.\n\n" + HELP
+            data["fmt"][key] = args[1] in ON
+        else:
+            return HELP
+        await store.save()
+        return render_panel(data)
+
+    if cmd == ".mirror":
+        if len(args) == 1 and args[0] in ON | OFF:
+            data["mirror"]["on"] = args[0] in ON
+            if not data["mirror"]["on"]:
+                await mimic.stop_all()
+        elif len(args) == 2 and args[0] == "mode" and args[1] in ("all", "only"):
+            data["mirror"]["mode"] = args[1]
+        elif len(parts) == 3 and args[0] in ("allow", "deny", "rm"):
+            uid, name = await resolve_person(client, parts[2])
+            if uid is None:
+                return "کاربر پیدا نشد (یوزرنیم، شماره یا آیدی عددی بده)."
+            m = data["mirror"]
+            m["allow"].pop(str(uid), None)
+            m["deny"].pop(str(uid), None)
+            if args[0] != "rm":
+                m[args[0]][str(uid)] = name
+            await mimic.stop(uid)
+        else:
+            return HELP
+        await store.save()
+        return render_panel(data)
+    return HELP
+
+
+# ───────────────────────────── بیدار نگه داشتن رندر ─────────────────────────────
+async def start_web():
+    async def ok(_):
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", ok)
+    app.router.add_get("/health", ok)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    log.info("سرور سلامت روی پورت %s بالا آمد", PORT)
+    return runner
+
+
+async def keep_alive():
+    if not PUBLIC_URL:
+        log.warning("RENDER_EXTERNAL_URL/KEEPALIVE_URL تنظیم نیست؛ پینگ غیرفعال.")
+        return
     await asyncio.sleep(60)
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(timeout=timeout) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as s:
         while True:
             try:
-                # POST خالی به همان آدرس وبهوک؛ هندلر وبهوک آن را بی‌اثر می‌پذیرد (OK)
-                async with s.post(url, json={"keepalive": True}) as r:
-                    log.info("[keepalive] %s -> %s", url, r.status)
+                async with s.get(PUBLIC_URL + "/health") as r:
+                    log.info("[keepalive] %s -> %s", PUBLIC_URL, r.status)
             except Exception as e:
                 log.warning("[keepalive] خطا: %r", e)
             await asyncio.sleep(KEEPALIVE_SECONDS)
 
 
-
-# ═══════════ وبهوک: اول سرور بالا می‌آید، بعد ثبت در روبیکا (با تلاش مجدد) ═══════════
-_SUBS = ("", "/receiveUpdate", "/receiveInlineMessage", "/receiveQuery", "/getSelectionItem", "/searchSelectionItems")
-_TYPES = ("ReceiveUpdate", "ReceiveInlineMessage", "ReceiveQuery", "GetSelectionItem", "SearchSelectionItems")
-
-
-async def register_endpoints(full_url: str):
-    pending, delay = list(_TYPES), 5
-    while pending:
-        for t in list(pending):
-            try:
-                await bot.update_bot_endpoints(full_url, t)
-                pending.remove(t)
-                log.info("[webhook] ثبت شد: %s -> %s", t, full_url)
-            except InvalidToken:
-                raise
-            except Exception as e:
-                log.warning("[webhook] ثبت %s روی %s ناموفق: %r", t, full_url, e)
-        if pending:
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 120)
-
-
-async def run_webhook():
-    base = WEBHOOK_PATH.rstrip("/")
-    app = web.Application()
-    for sub in _SUBS:
-        app.router.add_post(f"{base}{sub}", bot._handle_webhook)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    log.info("[webhook] سرور روی پورت %s بالا آمد", PORT)
-    await bot._registry.fire_startup()
-    reg = asyncio.create_task(register_endpoints(WEBHOOK_BASE + base))
-    try:
-        await asyncio.Event().wait()
-    finally:
-        reg.cancel()
-        await runner.cleanup()
-        await bot._registry.fire_shutdown()
-        await bot.close()
-
-# ═════════════════════════════════ اجرا ═════════════════════════════════
+# ───────────────────────────── اجرا ─────────────────────────────
 async def main():
-    if not WEBHOOK_BASE:
-        raise SystemExit("WEBHOOK_URL (یا RENDER_EXTERNAL_URL) تنظیم نشده است.")
+    if not (API_ID and API_HASH and STRING_SESSION):
+        raise SystemExit("TG_API_ID / TG_API_HASH / TG_STRING_SESSION را در Environment بگذار.")
+    runner = await start_web()  # اول پورت باز شود تا رندر سالم ببیند
+    client = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH,
+                            connection_retries=-1, retry_delay=2, auto_reconnect=True)
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise SystemExit("استرینگ‌سشن معتبر نیست؛ دوباره با get_session.py بگیر.")
+    me = await client.get_me()
+    store = Store(client)
+    await store.load()
+    mimic = Mimic(client, store, me.id)
 
-    tasks = []
-    if RUBIKA_STRING_SESSION:
-        tasks.append(asyncio.create_task(ProfileClock().run()))
-    else:
-        log.warning("RUBIKA_STRING_SESSION خالی است؛ بخش سلف اجرا نمی‌شود.")
-    tasks.append(asyncio.create_task(keep_alive(WEBHOOK_BASE + WEBHOOK_PATH)))
+    @client.on(events.NewMessage(outgoing=True))
+    async def _out(event):
+        if event.chat_id == me.id and event.raw_text.startswith("."):
+            reply = await handle_command(client, store, mimic, event.raw_text)
+            try:
+                await client.edit_message("me", event.id, reply)  # دستور تبدیل به پاسخ می‌شود
+            except Exception:
+                await client.send_message("me", reply)
+            return
+        await format_outgoing(client, me.id, store, event.chat_id, event.message)
 
+    @client.on(events.UserUpdate)
+    async def _upd(event):
+        if event.action is None or not event.is_private:
+            return
+        try:
+            peer = await event.get_input_sender()
+        except Exception:
+            return
+        if peer is not None:
+            await mimic.on_action(event.sender_id, peer, event.action)
+
+    @client.on(events.NewMessage(incoming=True))
+    async def _in(event):
+        if event.is_private:  # وقتی پیام فرستاد، تایپش تمام شده
+            await mimic.stop(event.sender_id)
+
+    tasks = [asyncio.create_task(keep_alive())]
+    log.info("سلف آماده است: %s", me.id)
     try:
-        await run_webhook()
+        await client.run_until_disconnected()
     finally:
         for t in tasks:
             t.cancel()
-        for _, t in list(live.values()):
-            t.cancel()
+        await mimic.stop_all()
+        await runner.cleanup()
+    raise SystemExit("اتصال قطع شد؛ رندر دوباره اجرا می‌کند.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass
