@@ -1,2 +1,2 @@
-telethon>=1.40
-aiohttp
+python-telegram-bot==20.7
+aiohttp>=3.9,<4

@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: missed-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: XKiro_API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: KEEPALIVE_SECONDS
+        value: "240"
+      - key: XKiro_MODEL
+        value: qwen/qwen3.7-plus:free
+      - key: XKiro_BASE_URL
+        value: https://api.xkiro.com/v1
+      - key: BACKUP_CHAT_ID
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: BACKUP_EVERY_N
+        value: "20"
+      - key: BACKUP_FLUSH_SECONDS
+        value: "60"
