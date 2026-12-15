@@ -693,6 +693,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """آیدی عددی چت و کاربر رو می‌گه؛ برای ست‌کردن BACKUP_CHAT_ID و OWNER_ID توی Render."""
+    chat = update.effective_chat
+    user = update.effective_user
+    lines = [f"🆔 آیدی این چت: <code>{chat.id}</code>"]
+    if user:
+        lines.append(f"🆔 آیدی تو: <code>{user.id}</code>")
+    if chat.type != "private":
+        lines.append(
+            "برای بکاپ: همین آیدی چت رو توی Render به‌عنوان BACKUP_CHAT_ID بذار "
+            "(گروه خصوصی + ربات ادمین)."
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 async def enable_missed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         await update.message.reply_text("این قابلیت فقط توی گروه کار می‌کنه.")
@@ -965,6 +980,7 @@ async def main_async() -> None:
     ptb_app = Application.builder().token(BOT_TOKEN).build()
 
     ptb_app.add_handler(CommandHandler("start", start))
+    ptb_app.add_handler(CommandHandler("id", id_cmd))
     ptb_app.add_handler(CommandHandler("enable_missed", enable_missed))
     ptb_app.add_handler(CommandHandler("disable_missed", disable_missed))
     ptb_app.add_handler(CommandHandler("missed", send_missed_summary))
