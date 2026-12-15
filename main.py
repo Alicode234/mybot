@@ -12,9 +12,9 @@
 
 متغیرهای محیطی (Environment Variables در Render):
     BOT_TOKEN            توکن ربات از BotFather (اجباری)
-    XKiro_API_KEY        کلید xKiro (اختیاری؛ بدون کلید خلاصه داخلی کار می‌کنه)
-    XKiro_BASE_URL       پیش‌فرض: https://api.xkiro.com/v1
-    XKiro_MODEL          پیش‌فرض: qwen/qwen3.7-plus:free
+    XKIRO_API_KEY        کلید xKiro (اختیاری؛ بدون کلید خلاصه داخلی کار می‌کنه)
+    XKIRO_BASE_URL       پیش‌فرض: https://api.xkiro.com/v1
+    XKIRO_MODEL          پیش‌فرض: qwen/qwen3.7-plus:free
     WEBHOOK_SECRET       رمز وبهوک (اختیاری ولی توصیه می‌شه؛ فقط A-Z a-z 0-9 _ -)
     KEEPALIVE_SECONDS    فاصله پینگ بیدار باش، پیش‌فرض 240 (۴ دقیقه)؛ 0 یعنی خاموش
     PUBLIC_URL           آدرس عمومی سرویس؛ روی Render خودش از RENDER_EXTERNAL_URL پر می‌شه
