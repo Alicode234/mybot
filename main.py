@@ -4,6 +4,7 @@
   ۱) تقلید فعالیت پیوی (تایپ، ضبط ویس، آپلود و ...)
   ۲) فرمت خودکار پیام‌های خروجی (بولد، نقل‌قول و ...)
   ۲.۵) تگ گروهی: .tag / .tag(listen) / .tag('HH:MM') (لیست افراد داخل Saved Messages)
+  ۲.۷) ساعت و تاریخ شمسی روی بیو (و/یا نام) پروفایل، هر دقیقه: .clock on|off
   ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror)
   ۴) بیدار نگه داشتن رندر (سرور کوچک + پینگ هر ۱۰ دقیقه)
 
@@ -63,6 +64,7 @@ DEFAULTS = {
             "mono": False, "spoiler": False, "quote": True},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
     "tag": {"on": True, "size": 30, "max": 200},
+    "clock": {"on": False, "target": "bio", "base_bio": "", "base_last": ""},
 }
 ON = {"on", "1", "روشن", "true"}
 OFF = {"off", "0", "خاموش", "false"}
@@ -482,6 +484,123 @@ class Tagger:
             self.tags.remove_chat(chat_id)  # یک‌بار مصرف: بعد از تگ، لیست پاک و گوش دادن تمام می‌شود
         await self.notify(f"✅ {len(users)} نفر تگ شدند ({label}) در {title}.")
 
+
+# ───────────────────────────── ساعت و تاریخ شمسی پروفایل ─────────────────────────────
+def gregorian_to_jalali(gy: int, gm: int, gd: int):
+    g_d_m = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    if gy > 1600:
+        jy, gy = 979, gy - 1600
+    else:
+        jy, gy = 0, gy - 621
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
+            - 80 + gd + g_d_m[gm - 1])
+    jy += 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def jalali_str(dt: datetime) -> str:
+    jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+    return f"{jy:04d}/{jm:02d}/{jd:02d}"
+
+
+_CLOCK_BIO_RE = re.compile(r"\s*\|?\s*⏰\s*\d{1,2}:\d{2}.*$", re.S)
+_CLOCK_NAME_RE = re.compile(r"\s*\d{1,2}:\d{2}\s*$")
+
+
+def strip_clock_bio(text: str) -> str:
+    return _CLOCK_BIO_RE.sub("", text or "").strip()
+
+
+def strip_clock_name(text: str) -> str:
+    return _CLOCK_NAME_RE.sub("", text or "").strip()
+
+
+class Clock:
+    """ساعت (HH:MM) و تاریخ شمسی را روی بیو و/یا نام (فامیل) پروفایل می‌نویسد."""
+
+    def __init__(self, client, store: Store, me):
+        self.client, self.store = client, store
+        self.limit = 140 if getattr(me, "premium", False) else 70
+        self.last = None
+
+    def texts(self, now: datetime):
+        c = self.store.data["clock"]
+        t, d = now.strftime("%H:%M"), jalali_str(now)
+        bio = last = None
+        if c["target"] in ("bio", "both"):
+            core = f"⏰ {t} | 📅 {d}"
+            base = (c["base_bio"] or "").strip()
+            room = self.limit - len(core) - 3
+            if base and room > 1:
+                base = base if len(base) <= room else base[:room - 1].rstrip() + "…"
+                bio = f"{base} | {core}"
+            else:
+                bio = core
+        if c["target"] in ("name", "both"):
+            last = f"{(c['base_last'] or '').strip()} {t}".strip()[:64]
+        return bio, last
+
+    async def _apply(self, bio, last):
+        kw = {}
+        if bio is not None:
+            kw["about"] = bio
+        if last is not None:
+            kw["last_name"] = last
+        if kw:
+            await self.client(functions.account.UpdateProfileRequest(**kw))
+
+    async def capture(self):
+        """بیو و فامیل فعلی را (بدون ساعت قبلی) به‌عنوان پایه ذخیره می‌کند."""
+        full = await self.client(functions.users.GetFullUserRequest(types.InputUserSelf()))
+        me = await self.client.get_me()
+        c = self.store.data["clock"]
+        c["base_bio"] = strip_clock_bio(full.full_user.about or "")
+        c["base_last"] = strip_clock_name(me.last_name or "")
+
+    async def restore(self):
+        """پروفایل را به حالت قبل از ساعت برمی‌گرداند."""
+        c = self.store.data["clock"]
+        await self._apply((c["base_bio"] or "")[:self.limit], (c["base_last"] or "")[:64])
+        self.last = None
+
+    async def update_now(self):
+        bio, last = self.texts(datetime.now(TZ))
+        if (bio, last) != self.last:
+            await self._apply(bio, last)
+            self.last = (bio, last)
+
+    async def run(self):
+        backoff = 5
+        while True:
+            try:
+                if self.store.data["clock"]["on"]:
+                    await self.update_now()
+                backoff = 5
+                await asyncio.sleep(60 - (time.time() % 60) + 0.3)  # ابتدای دقیقه، از روی ساعت دیواری
+            except asyncio.CancelledError:
+                raise
+            except errors.FloodWaitError as e:
+                log.warning("[clock] FloodWait %ds", e.seconds)
+                await asyncio.sleep(min(e.seconds + 1, 600))
+            except errors.MessageNotModifiedError:
+                backoff = 5
+            except Exception as e:
+                log.warning("[clock] خطا: %r — تلاش دوباره تا %ds", e, backoff)
+                self.last = None
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 120)
+
 # ───────────────────────────── پنل (Saved Messages) ─────────────────────────────
 HELP = (
     "دستورها (فقط داخل محل پنل: گروه ذخیره‌سازی یا Saved Messages):\n"
@@ -496,6 +615,9 @@ HELP = (
     ".tags  ← لیست‌های ذخیره‌شدهٔ تگ | .tags on|off | .tags size N | .tags max N\n"
     ".tags rm <آیدی گروه>  ← حذف لیست یک گروه | .tags clear  ← حذف همه\n"
     "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
+    ".clock on|off  ← ساعت و تاریخ شمسی روی پروفایل (هر دقیقه)\n"
+    ".clock target bio|name|both  ← روی بیو (ساعت+تاریخ) / روی فامیل (ساعت) / هر دو\n"
+    ".clock base <متن>  ← متن ثابت بیو کنار ساعت | .clock base -  ← بدون متن ثابت\n"
     "نکته: مونواسپیس با بقیهٔ استایل‌ها ترکیب نمی‌شود (فقط نقل‌قول کنارش کار می‌کند)."
 )
 
@@ -518,13 +640,20 @@ def render_tags(data: dict, tags) -> str:
     return "\n".join(lines)
 
 
+def render_clock(data: dict) -> str:
+    c = data["clock"]
+    tgt = {"bio": "بیو", "name": "فامیل", "both": "بیو و فامیل"}[c["target"]]
+    base = c["base_bio"] or "—"
+    return f"🕒 ساعت پروفایل: {_flag(c['on'])} | هدف: {tgt}\nمتن ثابت بیو: {base}"
+
+
 def render_panel(data: dict, tags=None) -> str:
     f, m = data["fmt"], data["mirror"]
     styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
     mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
     return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
             f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
-            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{HELP}")
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{render_clock(data)}\n\n{HELP}")
 
 
 async def resolve_person(client, arg: str):
@@ -541,12 +670,47 @@ async def resolve_person(client, arg: str):
         return None, None
 
 
-async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=None) -> str:
+async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=None, clock=None) -> str:
     parts = text.strip().split()
     cmd = parts[0].lower()
     args = [p.lower() for p in parts[1:]]
     data = store.data
     if cmd in (".panel", ".help"):
+        return render_panel(data, tags)
+
+    if cmd == ".clock" and clock is not None:
+        c = data["clock"]
+        try:
+            if not args:
+                return render_clock(data)
+            if len(args) == 1 and args[0] in ON | OFF:
+                turn_on = args[0] in ON
+                if turn_on and not c["on"]:
+                    await clock.capture()  # بیو/فامیل فعلی = پایه
+                    c["on"] = True
+                    await clock.update_now()
+                elif not turn_on and c["on"]:
+                    c["on"] = False
+                    await clock.restore()
+            elif len(args) == 2 and args[0] == "target" and args[1] in ("bio", "name", "both"):
+                was_on = c["on"]
+                if was_on:
+                    await clock.restore()
+                c["target"] = args[1]
+                if was_on:
+                    await clock.update_now()
+            elif parts[1].lower() == "base" and len(parts) >= 3:
+                c["base_bio"] = "" if parts[2] == "-" else " ".join(parts[2:])[:clock.limit - 25]  # جا برای ساعت و تاریخ
+                clock.last = None
+                if c["on"]:
+                    await clock.update_now()
+            else:
+                return HELP
+        except errors.FloodWaitError as e:
+            return f"⚠️ تلگرام گفت {e.seconds} ثانیه صبر کن؛ بعداً دوباره امتحان کن."
+        except Exception as e:
+            return f"⚠️ خطا: {e!r}"
+        await store.save()
         return render_panel(data, tags)
 
     if cmd == ".tags":
@@ -677,6 +841,7 @@ async def main():
     tags = TagStore(client, home)
     await tags.load()
     tagger = Tagger(client, store, tags)
+    clock = Clock(client, store, me)
 
     @client.on(events.NewMessage(outgoing=True))
     async def _out(event):
@@ -687,7 +852,7 @@ async def main():
                 pass
             return
         if event.chat_id == home_id and event.raw_text.startswith("."):
-            reply = await handle_command(client, store, mimic, event.raw_text, tags)
+            reply = await handle_command(client, store, mimic, event.raw_text, tags, clock)
             try:
                 await client.edit_message(home, event.id, reply)  # دستور تبدیل به پاسخ می‌شود
             except Exception:
@@ -721,7 +886,7 @@ async def main():
             except Exception as e:
                 log.warning("ثبت فرستنده ناموفق: %r", e)
 
-    tasks = [asyncio.create_task(keep_alive()), asyncio.create_task(tags.loop())]
+    tasks = [asyncio.create_task(keep_alive()), asyncio.create_task(tags.loop()), asyncio.create_task(clock.run())]
     log.info("سلف آماده است: %s", me.id)
     try:
         await client.run_until_disconnected()
