@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: missed-bot
+    name: mybot
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -9,23 +9,11 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"
-      - key: BOT_TOKEN
+      - key: TG_API_ID
         sync: false
-      - key: XKIRO_API_KEY
+      - key: TG_API_HASH
         sync: false
-      - key: WEBHOOK_SECRET
-        generateValue: true
+      - key: TG_STRING_SESSION
+        sync: false
       - key: KEEPALIVE_SECONDS
-        value: "240"
-      - key: XKIRO_MODEL
-        value: qwen/qwen3.7-plus:free
-      - key: XKIRO_BASE_URL
-        value: https://api.xkiro.com/v1
-      - key: BACKUP_CHAT_ID
-        sync: false
-      - key: OWNER_ID
-        sync: false
-      - key: BACKUP_EVERY_N
-        value: "20"
-      - key: BACKUP_FLUSH_SECONDS
-        value: "60"
+        value: "600"
