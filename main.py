@@ -3,28 +3,23 @@
 سلف تلگرام (Telethon) برای رندر رایگان
   ۱) تقلید فعالیت پیوی (تایپ، ضبط ویس، آپلود و ...)
   ۲) فرمت خودکار پیام‌های خروجی (بولد، نقل‌قول و ...)
-  ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror / .tag)
+  ۲.۵) تگ گروهی: .tag / .tag(listen) / .tag('HH:MM') (لیست افراد داخل Saved Messages)
+  ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror)
   ۴) بیدار نگه داشتن رندر (سرور کوچک + پینگ هر ۱۰ دقیقه)
-
-قابلیت تگ (.tag):
-  .tag                 ← همهٔ فرستنده‌های امروزِ گروه فعلی را تگ می‌کند (پیام دستور حذف می‌شود)
-  .tag listen          ← از این لحظه هر پیامِ گروه را ذخیره می‌کند تا با .tag تگ شوند
-  .tag('19:20')        ← فقط کسانی که از آن ساعتِ امروز پیام داده‌اند تگ می‌شوند
-  .tag off / .tag clear / .tag list
-  لیست ذخیره‌شده‌ها داخل یک پیام #selftag در Saved Messages است (حافظهٔ رندر لازم ندارد).
-  تگ‌شدن فقط با منشنِ قابل‌کلیک انجام می‌شود (حذف خودکار پیام‌های قدیمی‌تر از ۷ روز).
-
 
 متغیرهای محیطی:
   TG_API_ID, TG_API_HASH   از my.telegram.org
   TG_STRING_SESSION        خروجی get_session.py   (محرمانه!)
+  STORAGE_CHAT_ID          آیدی عددی گروه برای پنل/تنظیمات/لیست تگ (مثل -1001234567890)؛
+                           اگر خالی باشد Saved Messages استفاده می‌شود. آیدی را با «.id» بگیر.
   PORT                     رندر خودش می‌گذارد
   RENDER_EXTERNAL_URL      رندر خودش می‌گذارد (یا KEEPALIVE_URL)
   KEEPALIVE_SECONDS        پیش‌فرض 600
-تنظیمات پنل داخل خود Saved Messages ذخیره می‌شود (با ری‌استارت رندر از بین نمی‌رود).
+تنظیمات پنل و لیست تگ داخل همان گروه (یا Saved Messages) ذخیره می‌شود؛ با ری‌استارت رندر از بین نمی‌رود.
 """
 import asyncio
 import copy
+import io
 import json
 import logging
 import os
@@ -34,8 +29,14 @@ from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
-from telethon import TelegramClient, errors, events, functions, types
+from telethon import TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import StringSession
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Asia/Tehran")
+except Exception:  # ایران ساعت تابستانی ندارد
+    TZ = timezone(timedelta(hours=3, minutes=30))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("telethon").setLevel(logging.WARNING)
@@ -45,15 +46,13 @@ log = logging.getLogger("self")
 API_ID = int(os.getenv("TG_API_ID", "0") or 0)
 API_HASH = os.getenv("TG_API_HASH", "")
 STRING_SESSION = os.getenv("TG_STRING_SESSION", "")
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()  # خالی = Saved Messages
 PORT = int(os.getenv("PORT", "8080"))
 PUBLIC_URL = (os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 KEEPALIVE_SECONDS = int(os.getenv("KEEPALIVE_SECONDS", "600"))
 
 # ───────────────────────────── تنظیمات ─────────────────────────────
 CFG_TAG = "#selfcfg"
-TAG_TAG = "#selftag"
-TAG_TTL_DAYS = 7          # پیام‌های قدیمی‌تر از این از لیست تگ پاک می‌شوند
-TAG_MAX_USERS = 180       # سقف تعداد تگ در یک پیام
 FMT_KEYS = ("bold", "italic", "underline", "strike", "mono", "spoiler", "quote")
 FMT_FA = {"bold": "بولد", "italic": "ایتالیک", "underline": "زیرخط", "strike": "خط‌خورده",
           "mono": "مونواسپیس", "spoiler": "اسپویلر", "quote": "نقل‌قول"}
@@ -63,7 +62,7 @@ DEFAULTS = {
     "fmt": {"on": False, "bold": False, "italic": False, "underline": False, "strike": False,
             "mono": False, "spoiler": False, "quote": True},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
-    "tag": {"on": False, "chats": {}},
+    "tag": {"on": True, "size": 30, "max": 200},
 }
 ON = {"on", "1", "روشن", "true"}
 OFF = {"off", "0", "خاموش", "false"}
@@ -81,13 +80,13 @@ def merge(base: dict, new: dict) -> dict:
 class Store:
     """تنظیمات را داخل یک پیام #selfcfg در Saved Messages نگه می‌دارد."""
 
-    def __init__(self, client):
-        self.client = client
+    def __init__(self, client, home="me"):
+        self.client, self.home = client, home
         self.data = copy.deepcopy(DEFAULTS)
         self.msg_id = None
 
     async def load(self):
-        async for m in self.client.iter_messages("me", search=CFG_TAG, limit=10):
+        async for m in self.client.iter_messages(self.home, search=CFG_TAG, limit=10):
             if m.out and (m.raw_text or "").startswith(CFG_TAG):
                 try:
                     merge(self.data, json.loads(m.raw_text[len(CFG_TAG):].strip()))
@@ -102,89 +101,14 @@ class Store:
         text = CFG_TAG + "\n" + json.dumps(self.data, ensure_ascii=False)
         if self.msg_id:
             try:
-                await self.client.edit_message("me", self.msg_id, text)
+                await self.client.edit_message(self.home, self.msg_id, text)
                 return
             except errors.MessageNotModifiedError:
                 return
-            except Exception as e:
+            except Exception as e:  # از جمله پیام قدیمی که دیگر قابل ویرایش نیست
                 log.warning("ویرایش پیام تنظیمات ناموفق: %r", e)
-        m = await self.client.send_message("me", text)
+        m = await self.client.send_message(self.home, text)
         self.msg_id = m.id
-
-
-class TagStore:
-    """لیست فرستنده‌های هر گروه را داخل یک پیام #selftag در Saved Messages نگه می‌دارد.
-
-    ساختار: {"<chat_id>": {"<user_id>": {"n": نام, "u": یوزرنیم, "t": آخرین زمان (epoch)}}}
-    با ری‌استارت/کرش رندر از بین نمی‌رود و حافظهٔ رندر مصرف نمی‌کند.
-    """
-
-    def __init__(self, client):
-        self.client = client
-        self.data = {}
-        self.msg_id = None
-        self._lock = asyncio.Lock()
-
-    async def load(self):
-        async for m in self.client.iter_messages("me", search=TAG_TAG, limit=10):
-            if m.out and (m.raw_text or "").startswith(TAG_TAG):
-                try:
-                    self.data = json.loads(m.raw_text[len(TAG_TAG):].strip()) or {}
-                    self.msg_id = m.id
-                    log.info("لیست تگ از Saved Messages خوانده شد")
-                    return
-                except Exception:
-                    continue
-        await self.save()
-
-    async def save(self):
-        async with self._lock:
-            text = TAG_TAG + "\n" + json.dumps(self.data, ensure_ascii=False)
-            if self.msg_id:
-                try:
-                    await self.client.edit_message("me", self.msg_id, text)
-                    return
-                except errors.MessageNotModifiedError:
-                    return
-                except Exception as e:
-                    log.warning("ویرایش پیام لیست تگ ناموفق: %r", e)
-            m = await self.client.send_message("me", text)
-            self.msg_id = m.id
-
-    def prune(self):
-        """حذف رکوردهای قدیمی‌تر از TAG_TTL_DAYS روز."""
-        cutoff = time.time() - TAG_TTL_DAYS * 86400
-        for chat in list(self.data):
-            for uid in list(self.data[chat]):
-                if self.data[chat][uid].get("t", 0) < cutoff:
-                    del self.data[chat][uid]
-            if not self.data[chat]:
-                del self.data[chat]
-
-    def add(self, chat_id: int, user_id: int, name: str, username: str = ""):
-        chat = self.data.setdefault(str(chat_id), {})
-        rec = chat.setdefault(str(user_id), {})
-        rec["t"] = time.time()
-        if name:
-            rec["n"] = name
-        if username:
-            rec["u"] = username
-
-    def users(self, chat_id: int, since: float = 0.0):
-        """فرستنده‌های گروه؛ اگر since داده شود فقط آن‌هایی که از آن لحظه پیام داده‌اند."""
-        chat = self.data.get(str(chat_id), {})
-        out = []
-        for uid, rec in chat.items():
-            if rec.get("t", 0) >= since:
-                out.append((int(uid), rec.get("n") or "؟", rec.get("u") or ""))
-        out.sort(key=lambda x: x[0])  # مرتب بر اساس آیدی، برای خروجی پایدار
-        return out
-
-    def clear(self, chat_id: int | None = None):
-        if chat_id is None:
-            self.data = {}
-        else:
-            self.data.pop(str(chat_id), None)
 
 
 # ───────────────────────────── فرمت خودکار ─────────────────────────────
@@ -222,7 +146,7 @@ async def format_outgoing(client, my_id: int, store: Store, chat_id: int, msg):
     fmt = store.data["fmt"]
     if not fmt["on"] or not any(fmt[k] for k in FMT_KEYS):
         return
-    if chat_id == my_id:  # Saved Messages = پنل؛ دست نمی‌زنیم
+    if chat_id == my_id:  # محل پنل (Saved Messages یا گروه ذخیره‌سازی)؛ دست نمی‌زنیم
         return
     text = msg.raw_text
     if not text or msg.fwd_from or getattr(msg, "via_bot_id", None):
@@ -332,9 +256,235 @@ class Mimic:
             await self.stop(uid)
 
 
+
+# ───────────────────────────── تگ گروهی (.tag) ─────────────────────────────
+TAG_FILE = "#selftag"
+TAG_RE = re.compile(r"^\.tag(?:\(\s*['\"]?([^'\")]*?)['\"]?\s*\))?(?:\s+(.*))?$", re.S)
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+TIME_RE = re.compile(r"^(\d{1,2})[:.](\d{2})$")
+
+
+def short_name(u) -> str:
+    name = (getattr(u, "first_name", None) or getattr(u, "username", None) or "").replace("\n", " ").strip()
+    return name[:16] or "👤"
+
+
+def taggable(u) -> bool:
+    return (isinstance(u, types.User) and not u.bot and not u.is_self and not u.deleted
+            and u.access_hash is not None)
+
+
+class TagStore:
+    """لیست افراد گوش‌داده‌شده؛ داخل یک فایل JSON در Saved Messages (کپشن #selftag) ذخیره می‌شود."""
+
+    def __init__(self, client, home="me"):
+        self.client, self.home = client, home
+        self.data = {"chats": {}}
+        self.msg_id = None
+        self.dirty = False
+        self._lock = asyncio.Lock()
+
+    async def load(self):
+        async for m in self.client.iter_messages(self.home, search=TAG_FILE, limit=10):
+            if m.out and m.document and (m.raw_text or "").strip() == TAG_FILE:
+                try:
+                    raw = await m.download_media(file=bytes)
+                    loaded = json.loads(raw)
+                    if isinstance(loaded.get("chats"), dict):
+                        self.data = loaded
+                    self.msg_id = m.id
+                    log.info("لیست تگ از Saved Messages خوانده شد (%d گروه)", len(self.data["chats"]))
+                    return
+                except Exception as e:
+                    log.warning("خواندن لیست تگ ناموفق: %r", e)
+
+    def chat(self, chat_id):
+        return self.data["chats"].get(str(chat_id))
+
+    def is_listening(self, chat_id) -> bool:
+        e = self.chat(chat_id)
+        return bool(e and e.get("listen"))
+
+    def start_listen(self, chat_id, title: str):
+        self.data["chats"][str(chat_id)] = {"title": title, "listen": True, "users": {}}
+        self.dirty = True
+
+    def add_user(self, chat_id, user):
+        e = self.chat(chat_id)
+        if not e or not e.get("listen") or not taggable(user):
+            return
+        if str(user.id) not in e["users"]:
+            e["users"][str(user.id)] = [user.access_hash, short_name(user)]
+            self.dirty = True
+
+    def remove_chat(self, chat_id) -> bool:
+        if self.data["chats"].pop(str(chat_id), None) is not None:
+            self.dirty = True
+            return True
+        return False
+
+    async def flush(self):
+        if not self.dirty:
+            return
+        async with self._lock:
+            self.dirty = False
+            payload = io.BytesIO(json.dumps(self.data, ensure_ascii=False).encode("utf-8"))
+            payload.name = "selftag.json"
+            try:
+                if self.msg_id:
+                    await self.client.edit_message(self.home, self.msg_id, TAG_FILE, file=payload)
+                else:
+                    m = await self.client.send_file(self.home, payload, caption=TAG_FILE, force_document=True)
+                    self.msg_id = m.id
+            except errors.MessageNotModifiedError:
+                pass
+            except errors.FloodWaitError as e:
+                self.dirty = True
+                await asyncio.sleep(min(e.seconds + 1, 60))
+            except (errors.MessageIdInvalidError, errors.MessageEditTimeExpiredError):
+                self.msg_id, self.dirty = None, True  # پیام قدیمی قابل ویرایش نیست؛ نسخهٔ جدید می‌فرستیم
+            except Exception as e:
+                self.dirty = True
+                log.warning("ذخیرهٔ لیست تگ ناموفق: %r", e)
+
+    async def loop(self):
+        while True:
+            await asyncio.sleep(30)  # پشت‌سرهم ویرایش نمی‌کنیم تا FloodWait نخوریم
+            await self.flush()
+
+
+def build_tag_messages(users, header: str, size: int):
+    """users: [(id, hash, name)] -> [(text, entities)]"""
+    out = []
+    for i in range(0, len(users), size):
+        text, ents = (header + "\n") if (i == 0 and header) else "", []
+        for uid, h, name in users[i:i + size]:
+            label = name or "👤"
+            ents.append(types.InputMessageEntityMentionName(
+                utf16_len(text), utf16_len(label), types.InputUser(int(uid), int(h))))
+            text += label + " "
+        out.append((text.rstrip(), ents))
+    return out
+
+
+class Tagger:
+    def __init__(self, client, store: Store, tags: TagStore):
+        self.client, self.store, self.tags = client, store, tags
+
+    async def notify(self, text: str):
+        """جواب‌ها به محل ذخیره‌سازی (گروه پنل یا Saved Messages) می‌روند، نه گروهی که دستور در آن بود."""
+        try:
+            await self.client.send_message(self.tags.home, text)
+        except Exception as e:
+            log.warning("اعلان ناموفق: %r", e)
+
+    async def _collect_all(self, chat_id):
+        users = {}
+        async for u in self.client.iter_participants(chat_id):
+            if taggable(u):
+                users[u.id] = (u.id, u.access_hash, short_name(u))
+        return list(users.values())
+
+    async def _collect_since(self, chat_id, since_utc):
+        users = {}
+        async for m in self.client.iter_messages(chat_id, limit=5000):
+            if m.date < since_utc:
+                break
+            u = m.sender
+            if taggable(u) and u.id not in users:
+                users[u.id] = (u.id, u.access_hash, short_name(u))
+        return list(users.values())
+
+    async def _send(self, chat_id, users, header, reply_to):
+        cfg = self.store.data["tag"]
+        if len(users) > cfg["max"]:
+            await self.notify(f"⚠️ {len(users)} نفر پیدا شد؛ طبق سقف ({cfg['max']}) فقط همین‌قدر تگ می‌شود. "
+                              f"با «.tags max N» سقف را عوض کن.")
+            users = users[:cfg["max"]]
+        for idx, (text, ents) in enumerate(build_tag_messages(users, header, cfg["size"])):
+            for attempt in range(2):
+                try:
+                    await self.client.send_message(chat_id, text, formatting_entities=ents,
+                                                   reply_to=reply_to if idx == 0 else None)
+                    break
+                except errors.FloodWaitError as e:
+                    await asyncio.sleep(min(e.seconds + 1, 60))
+                except Exception as e:
+                    log.warning("ارسال تگ ناموفق: %r", e)
+                    await self.notify(f"⚠️ ارسال تگ ناموفق بود: {e!r}")
+                    return
+            await asyncio.sleep(1.5)
+
+    async def handle(self, event, arg, header: str):
+        chat_id = event.chat_id
+        reply_to = event.message.reply_to_msg_id
+        arg = (arg or "").translate(_DIGITS).strip().lower()
+        header = (header or "").strip()
+        try:
+            await event.delete()  # پیام دستور حذف می‌شود
+        except Exception as e:
+            log.warning("حذف پیام دستور ناموفق: %r", e)
+        chat = await event.get_chat()
+        title = getattr(chat, "title", None) or str(chat_id)
+
+        if arg == "listen":
+            self.tags.start_listen(chat_id, title)
+            await self.notify(f"🎧 گوش دادن شروع شد: {title}\nهر کسی از الان پیام بده ذخیره می‌شود؛ بعداً «.tag» بزن.")
+            return
+        if arg == "stop":
+            e = self.tags.chat(chat_id)
+            if e:
+                e["listen"] = False
+                self.tags.dirty = True
+            await self.notify(f"⏹ گوش دادن متوقف شد: {title} ({len(e['users']) if e else 0} نفر ذخیره است)")
+            return
+
+        users, label = [], ""
+        try:
+            m = TIME_RE.match(arg)
+            if m:
+                h, mi = int(m.group(1)), int(m.group(2))
+                now = datetime.now(TZ)
+                if h > 23 or mi > 59:
+                    await self.notify(f"⚠️ ساعت نامعتبر: {arg}")
+                    return
+                since = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+                if since > now:
+                    await self.notify(f"⚠️ {arg} هنوز نرسیده؛ فقط ساعت‌های امروز که گذشته‌اند قابل‌قبول است (روز قبل را نمی‌گیرد).")
+                    return
+                users = await self._collect_since(chat_id, since.astimezone(timezone.utc))
+                label = f"از ساعت {arg}"
+            elif arg in ("", "all"):
+                e = self.tags.chat(chat_id)
+                if arg == "" and e and e["users"]:
+                    users = [(int(k), v[0], v[1]) for k, v in e["users"].items()]
+                    label = "لیست ذخیره‌شده"
+                else:
+                    users = await self._collect_all(chat_id)
+                    label = "همهٔ اعضا"
+            else:
+                await self.notify(f"⚠️ آرگومان ناشناخته: {arg}\nمجاز: listen / stop / all / 'HH:MM'")
+                return
+        except errors.ChatAdminRequiredError:
+            await self.notify("⚠️ تلگرام لیست اعضای این گروه را به غیرادمین‌ها نمی‌دهد. "
+                              "از «.tag(listen)» یا «.tag('HH:MM')» استفاده کن.")
+            return
+        except Exception as e:
+            log.warning("جمع‌آوری افراد ناموفق: %r", e)
+            await self.notify(f"⚠️ جمع‌آوری افراد ناموفق بود: {e!r}")
+            return
+
+        if not users:
+            await self.notify(f"ℹ️ کسی برای تگ پیدا نشد ({label}) در {title}.")
+            return
+        await self._send(chat_id, users, header, reply_to)
+        if label == "لیست ذخیره‌شده":
+            self.tags.remove_chat(chat_id)  # یک‌بار مصرف: بعد از تگ، لیست پاک و گوش دادن تمام می‌شود
+        await self.notify(f"✅ {len(users)} نفر تگ شدند ({label}) در {title}.")
+
 # ───────────────────────────── پنل (Saved Messages) ─────────────────────────────
 HELP = (
-    "دستورها (فقط همین‌جا، Saved Messages):\n"
+    "دستورها (فقط داخل محل پنل: گروه ذخیره‌سازی یا Saved Messages):\n"
     ".panel  ← نمایش وضعیت\n"
     ".fmt on|off  ← کل فرمت خودکار\n"
     ".fmt <نوع> on|off  ← bold / italic / underline / strike / mono / spoiler / quote\n"
@@ -343,13 +493,9 @@ HELP = (
     ".mirror allow <@یوزرنیم یا آیدی>  ← افزودن به لیست سفید\n"
     ".mirror deny <@یوزرنیم یا آیدی>  ← افزودن به لیست سیاه\n"
     ".mirror rm <@یوزرنیم یا آیدی>  ← حذف از هر دو لیست\n"
-    "\n"
-    "تگ (داخل گروه):\n"
-    ".tag  ← تگ همهٔ فرستنده‌های امروزِ گروه (پیام دستور حذف می‌شود)\n"
-    ".tag listen  ← از این لحظه هر پیامِ گروه ذخیره می‌شود\n"
-    ".tag('19:20')  ← فقط کسانی که از آن ساعت امروز پیام داده‌اند\n"
-    ".tag off / .tag clear / .tag list\n"
-    "\n"
+    ".tags  ← لیست‌های ذخیره‌شدهٔ تگ | .tags on|off | .tags size N | .tags max N\n"
+    ".tags rm <آیدی گروه>  ← حذف لیست یک گروه | .tags clear  ← حذف همه\n"
+    "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
     "نکته: مونواسپیس با بقیهٔ استایل‌ها ترکیب نمی‌شود (فقط نقل‌قول کنارش کار می‌کند)."
 )
 
@@ -362,15 +508,23 @@ def _names(d: dict) -> str:
     return "، ".join(f"{v} ({k})" for k, v in d.items()) or "—"
 
 
-def render_panel(data: dict) -> str:
-    f, m, t = data["fmt"], data["mirror"], data["tag"]
+def render_tags(data: dict, tags) -> str:
+    t = data["tag"]
+    lines = [f"🏷 تگ: {_flag(t['on'])}  | هر پیام {t['size']} نفر | سقف {t['max']} نفر"]
+    for cid, e in (tags.data["chats"].items() if tags else []):
+        lines.append(f"• {e.get('title', '?')} ({cid}): {len(e['users'])} نفر | {'🎧 در حال گوش دادن' if e.get('listen') else '⏹ متوقف'}")
+    if len(lines) == 1:
+        lines.append("هیچ لیست ذخیره‌شده‌ای نیست.")
+    return "\n".join(lines)
+
+
+def render_panel(data: dict, tags=None) -> str:
+    f, m = data["fmt"], data["mirror"]
     styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
     mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
-    chats = "، ".join(str(c) for c in t["chats"]) or "—"
     return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
             f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
-            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n"
-            f"🏷️ ذخیرهٔ تگ: {_flag(t['on'])}\nگروه‌های در حال ذخیره: {chats}\n\n{HELP}")
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{HELP}")
 
 
 async def resolve_person(client, arg: str):
@@ -387,13 +541,35 @@ async def resolve_person(client, arg: str):
         return None, None
 
 
-async def handle_command(client, store: Store, mimic: Mimic, text: str) -> str:
+async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=None) -> str:
     parts = text.strip().split()
     cmd = parts[0].lower()
     args = [p.lower() for p in parts[1:]]
     data = store.data
     if cmd in (".panel", ".help"):
-        return render_panel(data)
+        return render_panel(data, tags)
+
+    if cmd == ".tags":
+        t = data["tag"]
+        if not args:
+            return render_tags(data, tags)
+        if len(args) == 1 and args[0] in ON | OFF:
+            t["on"] = args[0] in ON
+        elif len(args) == 2 and args[0] in ("size", "max") and args[1].isdigit():
+            lo, hi = (1, 50) if args[0] == "size" else (1, 2000)
+            t[args[0]] = max(lo, min(hi, int(args[1])))
+        elif len(args) == 2 and args[0] == "rm" and tags is not None:
+            if not tags.remove_chat(args[1]):
+                return "گروهی با این آیدی در لیست نیست.\n\n" + render_tags(data, tags)
+        elif args == ["clear"] and tags is not None:
+            tags.data["chats"].clear()
+            tags.dirty = True
+        else:
+            return HELP
+        await store.save()
+        if tags is not None:
+            await tags.flush()
+        return render_panel(data, tags)
 
     if cmd == ".fmt":
         if len(args) == 1 and args[0] in ON | OFF:
@@ -406,7 +582,7 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str) -> str:
         else:
             return HELP
         await store.save()
-        return render_panel(data)
+        return render_panel(data, tags)
 
     if cmd == ".mirror":
         if len(args) == 1 and args[0] in ON | OFF:
@@ -428,108 +604,8 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str) -> str:
         else:
             return HELP
         await store.save()
-        return render_panel(data)
+        return render_panel(data, tags)
     return HELP
-
-
-# ───────────────────────────── قابلیت تگ (.tag) ─────────────────────────────
-_TG_TIME = re.compile(r"^\(?(\d{1,2})[:.](\d{2})\)?$")
-
-
-def _today_start_ts() -> float:
-    """نیمه‌شب امروز به وقت تهران (UTC+3:30)."""
-    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
-    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-
-
-def _time_arg(arg: str):
-    """'19:20' یا ('19:20') → timestamp امروز؛ None یعنی نامعتبر."""
-    m = _TG_TIME.match(arg.strip())
-    if not m:
-        return None
-    h, mi = int(m.group(1)), int(m.group(2))
-    if h > 23 or mi > 59:
-        return None
-    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
-    return now.replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
-
-
-async def _delete_soon(client, chat_id: int, msg_id: int):
-    try:
-        await client.delete_messages(chat_id, msg_id)
-    except Exception as e:
-        log.warning("حذف پیام دستور ناموفق: %r", e)
-
-
-async def build_tag_message(client, chat, users) -> tuple[str, list]:
-    """متن + انتیتی‌های منشن قابل‌کلیک. users: [(uid, name, username), ...]"""
-    parts, ents, pos = [], [], 0
-    for i, (uid, name, uname) in enumerate(users[:TAG_MAX_USERS]):
-        if i:
-            parts.append("، ")
-            pos += len("، ")
-        parts.append(name)
-        ents.append(types.MessageEntityMentionName(pos, len(name),
-                    await client.get_input_entity(uid)))
-        pos += len(name)
-    return "".join(parts), ents
-
-
-async def handle_tag_command(client, store: Store, tstore: TagStore, event) -> str | None:
-    """دستور .tag داخل گروه. مقدار برگشتی = پاسخی که در Saved Messages فرستاده شود (None = فقط حذف)."""
-    chat = await event.get_chat()
-    chat_id = event.chat_id
-    text = (event.raw_text or "").strip()
-    arg = text[4:].strip()  # بعد از ".tag"
-    low = arg.lower()
-
-    if low == "off":
-        tstore.data.pop(str(chat_id), None)
-        store.data["tag"]["chats"].pop(str(chat_id), None)
-        await store.save()
-        await tstore.save()
-        return "✅ ذخیرهٔ تگ این گروه خاموش شد و لیستش پاک شد."
-
-    if low == "clear":
-        tstore.clear(chat_id)
-        await tstore.save()
-        return "✅ لیست ذخیره‌شدهٔ این گروه خالی شد."
-
-    if low == "list":
-        users = tstore.users(chat_id)
-        if not users:
-            return "لیست این گروه خالی است. با `.tag listen` شروع به ذخیره کن."
-        lines = [f"• {n}" + (f" (@{u})" if u else "") for _, n, u in users[:40]]
-        more = f"\n… و {len(users) - 40} نفر دیگر" if len(users) > 40 else ""
-        return f"🏷️ {len(users)} نفر ذخیره شده:\n" + "\n".join(lines) + more
-
-    if low == "listen":
-        store.data["tag"]["on"] = True
-        store.data["tag"]["chats"][str(chat_id)] = True
-        await store.save()
-        return "👂 گوش دادن به این گروه روشن شد؛ هر پیامی که بفرستند ذخیره می‌شود. با `.tag` تگشان کن یا `.tag off` خاموشش کن."
-
-    # تگ کردن: همهٔ امروز، یا از یک ساعت خاص
-    since = _today_start_ts()
-    if arg:
-        ts = _time_arg(arg)
-        if ts is None:
-            return "ساعت نامعتبر. نمونه: `.tag('19:20')`"
-        since = ts
-
-    users = tstore.users(chat_id, since=since)
-    if not users:
-        return "کسی در این بازه پیام نداده (یا لیست خالی است)."
-
-    msg_text, ents = await build_tag_message(client, chat, users)
-    try:
-        await client.send_message(chat, msg_text, formatting_entities=ents)
-    except errors.FloodWaitError as e:
-        return f"⏳ تلگرام موقتاً محدود کرده؛ {e.seconds} ثانیه بعد دوباره بزن."
-    except Exception as e:
-        log.warning("ارسال تگ ناموفق: %r", e)
-        return "ارسال تگ ناموفق بود؛ لاگ رندر را ببین."
-    return None
 
 
 # ───────────────────────────── بیدار نگه داشتن رندر ─────────────────────────────
@@ -562,6 +638,27 @@ async def keep_alive():
             await asyncio.sleep(KEEPALIVE_SECONDS)
 
 
+async def resolve_home(client, me):
+    """محل پنل/تنظیمات/لیست تگ: گروه STORAGE_CHAT_ID یا Saved Messages."""
+    if not STORAGE_CHAT_ID:
+        return "me", me.id
+    raw = STORAGE_CHAT_ID
+    if raw.lstrip("-").isdigit():
+        n = int(raw)
+        tries = [n] if n < 0 else [n, int(f"-100{n}"), -n]  # آیدی بدون -100 را هم امتحان می‌کنیم
+    else:
+        tries = [raw]  # یوزرنیم گروه
+    await client.get_dialogs()  # کش موجودیت‌ها (استرینگ‌سشن بعد از ری‌استارت کش ندارد)
+    for t in tries:
+        try:
+            peer = await client.get_input_entity(t)
+            log.info("محل ذخیره‌سازی: گروه %s", utils.get_peer_id(peer))
+            return peer, utils.get_peer_id(peer)
+        except Exception:
+            continue
+    raise SystemExit("گروه STORAGE_CHAT_ID پیدا نشد؛ مطمئن شو اکانت عضو گروه است و آیدی درست است (با .id بگیر).")
+
+
 # ───────────────────────────── اجرا ─────────────────────────────
 async def main():
     if not (API_ID and API_HASH and STRING_SESSION):
@@ -573,30 +670,35 @@ async def main():
     if not await client.is_user_authorized():
         raise SystemExit("استرینگ‌سشن معتبر نیست؛ دوباره با get_session.py بگیر.")
     me = await client.get_me()
-    store = Store(client)
+    home, home_id = await resolve_home(client, me)
+    store = Store(client, home)
     await store.load()
-    tstore = TagStore(client)
-    await tstore.load()
-    tstore.prune()
-    await tstore.save()
     mimic = Mimic(client, store, me.id)
+    tags = TagStore(client, home)
+    await tags.load()
+    tagger = Tagger(client, store, tags)
 
     @client.on(events.NewMessage(outgoing=True))
     async def _out(event):
-        if event.chat_id == me.id and event.raw_text.startswith("."):
-            reply = await handle_command(client, store, mimic, event.raw_text)
+        if event.raw_text.strip() == ".id":  # برای پیدا کردن آیدی گروه ذخیره‌سازی
             try:
-                await client.edit_message("me", event.id, reply)  # دستور تبدیل به پاسخ می‌شود
+                await client.edit_message(event.chat_id, event.id, f"🆔 {event.chat_id}")
             except Exception:
-                await client.send_message("me", reply)
+                pass
             return
-        if event.is_group and (event.raw_text or "").strip().startswith(".tag"):
-            await _delete_soon(client, event.chat_id, event.id)  # پیام دستور حذف می‌شود
-            reply = await handle_tag_command(client, store, tstore, event)
-            if reply:
-                await client.send_message("me", reply)
+        if event.chat_id == home_id and event.raw_text.startswith("."):
+            reply = await handle_command(client, store, mimic, event.raw_text, tags)
+            try:
+                await client.edit_message(home, event.id, reply)  # دستور تبدیل به پاسخ می‌شود
+            except Exception:
+                await client.send_message(home, reply)
             return
-        await format_outgoing(client, me.id, store, event.chat_id, event.message)
+        if event.is_group and store.data["tag"]["on"] and event.raw_text.startswith(".tag"):
+            mt = TAG_RE.match(event.raw_text.strip())
+            if mt:
+                await tagger.handle(event, mt.group(1), mt.group(2))
+                return
+        await format_outgoing(client, home_id, store, event.chat_id, event.message)
 
     @client.on(events.UserUpdate)
     async def _upd(event):
@@ -613,17 +715,13 @@ async def main():
     async def _in(event):
         if event.is_private:  # وقتی پیام فرستاد، تایپش تمام شده
             await mimic.stop(event.sender_id)
-        elif event.is_group and store.data["tag"]["on"] \
-                and str(event.chat_id) in store.data["tag"]["chats"]:
-            if event.sender_id and event.sender_id != me.id:
-                u = await event.get_sender()
-                name = " ".join(x for x in (getattr(u, "first_name", None),
-                                            getattr(u, "last_name", None)) if x) or "؟"
-                tstore.add(event.chat_id, event.sender_id, name,
-                           getattr(u, "username", "") or "")
-                await tstore.save()
+        elif event.is_group and tags.is_listening(event.chat_id):
+            try:
+                tags.add_user(event.chat_id, event.sender or await event.get_sender())
+            except Exception as e:
+                log.warning("ثبت فرستنده ناموفق: %r", e)
 
-    tasks = [asyncio.create_task(keep_alive())]
+    tasks = [asyncio.create_task(keep_alive()), asyncio.create_task(tags.loop())]
     log.info("سلف آماده است: %s", me.id)
     try:
         await client.run_until_disconnected()
@@ -631,6 +729,7 @@ async def main():
         for t in tasks:
             t.cancel()
         await mimic.stop_all()
+        await tags.flush()
         await runner.cleanup()
     raise SystemExit("اتصال قطع شد؛ رندر دوباره اجرا می‌کند.")
 
