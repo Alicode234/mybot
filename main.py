@@ -539,7 +539,7 @@ class Clock:
         t, d = now.strftime("%H:%M"), jalali_str(now)
         bio = last = None
         if c["target"] in ("bio", "both"):
-            core = f"⏰ {t} | 📅 {d}"
+            core = f"{t} | {d}"
             base = (c["base_bio"] or "").strip()
             room = self.limit - len(core) - 3
             if base and room > 1:
