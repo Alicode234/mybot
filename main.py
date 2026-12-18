@@ -3,8 +3,17 @@
 سلف تلگرام (Telethon) برای رندر رایگان
   ۱) تقلید فعالیت پیوی (تایپ، ضبط ویس، آپلود و ...)
   ۲) فرمت خودکار پیام‌های خروجی (بولد، نقل‌قول و ...)
-  ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror)
+  ۳) پنل مدیریت داخل Saved Messages (دستورهای .panel / .fmt / .mirror / .tag)
   ۴) بیدار نگه داشتن رندر (سرور کوچک + پینگ هر ۱۰ دقیقه)
+
+قابلیت تگ (.tag):
+  .tag                 ← همهٔ فرستنده‌های امروزِ گروه فعلی را تگ می‌کند (پیام دستور حذف می‌شود)
+  .tag listen          ← از این لحظه هر پیامِ گروه را ذخیره می‌کند تا با .tag تگ شوند
+  .tag('19:20')        ← فقط کسانی که از آن ساعتِ امروز پیام داده‌اند تگ می‌شوند
+  .tag off / .tag clear / .tag list
+  لیست ذخیره‌شده‌ها داخل یک پیام #selftag در Saved Messages است (حافظهٔ رندر لازم ندارد).
+  تگ‌شدن فقط با منشنِ قابل‌کلیک انجام می‌شود (حذف خودکار پیام‌های قدیمی‌تر از ۷ روز).
+
 
 متغیرهای محیطی:
   TG_API_ID, TG_API_HASH   از my.telegram.org
@@ -19,7 +28,9 @@ import copy
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
@@ -40,6 +51,9 @@ KEEPALIVE_SECONDS = int(os.getenv("KEEPALIVE_SECONDS", "600"))
 
 # ───────────────────────────── تنظیمات ─────────────────────────────
 CFG_TAG = "#selfcfg"
+TAG_TAG = "#selftag"
+TAG_TTL_DAYS = 7          # پیام‌های قدیمی‌تر از این از لیست تگ پاک می‌شوند
+TAG_MAX_USERS = 180       # سقف تعداد تگ در یک پیام
 FMT_KEYS = ("bold", "italic", "underline", "strike", "mono", "spoiler", "quote")
 FMT_FA = {"bold": "بولد", "italic": "ایتالیک", "underline": "زیرخط", "strike": "خط‌خورده",
           "mono": "مونواسپیس", "spoiler": "اسپویلر", "quote": "نقل‌قول"}
@@ -49,6 +63,7 @@ DEFAULTS = {
     "fmt": {"on": False, "bold": False, "italic": False, "underline": False, "strike": False,
             "mono": False, "spoiler": False, "quote": True},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
+    "tag": {"on": False, "chats": {}},
 }
 ON = {"on", "1", "روشن", "true"}
 OFF = {"off", "0", "خاموش", "false"}
@@ -95,6 +110,81 @@ class Store:
                 log.warning("ویرایش پیام تنظیمات ناموفق: %r", e)
         m = await self.client.send_message("me", text)
         self.msg_id = m.id
+
+
+class TagStore:
+    """لیست فرستنده‌های هر گروه را داخل یک پیام #selftag در Saved Messages نگه می‌دارد.
+
+    ساختار: {"<chat_id>": {"<user_id>": {"n": نام, "u": یوزرنیم, "t": آخرین زمان (epoch)}}}
+    با ری‌استارت/کرش رندر از بین نمی‌رود و حافظهٔ رندر مصرف نمی‌کند.
+    """
+
+    def __init__(self, client):
+        self.client = client
+        self.data = {}
+        self.msg_id = None
+        self._lock = asyncio.Lock()
+
+    async def load(self):
+        async for m in self.client.iter_messages("me", search=TAG_TAG, limit=10):
+            if m.out and (m.raw_text or "").startswith(TAG_TAG):
+                try:
+                    self.data = json.loads(m.raw_text[len(TAG_TAG):].strip()) or {}
+                    self.msg_id = m.id
+                    log.info("لیست تگ از Saved Messages خوانده شد")
+                    return
+                except Exception:
+                    continue
+        await self.save()
+
+    async def save(self):
+        async with self._lock:
+            text = TAG_TAG + "\n" + json.dumps(self.data, ensure_ascii=False)
+            if self.msg_id:
+                try:
+                    await self.client.edit_message("me", self.msg_id, text)
+                    return
+                except errors.MessageNotModifiedError:
+                    return
+                except Exception as e:
+                    log.warning("ویرایش پیام لیست تگ ناموفق: %r", e)
+            m = await self.client.send_message("me", text)
+            self.msg_id = m.id
+
+    def prune(self):
+        """حذف رکوردهای قدیمی‌تر از TAG_TTL_DAYS روز."""
+        cutoff = time.time() - TAG_TTL_DAYS * 86400
+        for chat in list(self.data):
+            for uid in list(self.data[chat]):
+                if self.data[chat][uid].get("t", 0) < cutoff:
+                    del self.data[chat][uid]
+            if not self.data[chat]:
+                del self.data[chat]
+
+    def add(self, chat_id: int, user_id: int, name: str, username: str = ""):
+        chat = self.data.setdefault(str(chat_id), {})
+        rec = chat.setdefault(str(user_id), {})
+        rec["t"] = time.time()
+        if name:
+            rec["n"] = name
+        if username:
+            rec["u"] = username
+
+    def users(self, chat_id: int, since: float = 0.0):
+        """فرستنده‌های گروه؛ اگر since داده شود فقط آن‌هایی که از آن لحظه پیام داده‌اند."""
+        chat = self.data.get(str(chat_id), {})
+        out = []
+        for uid, rec in chat.items():
+            if rec.get("t", 0) >= since:
+                out.append((int(uid), rec.get("n") or "؟", rec.get("u") or ""))
+        out.sort(key=lambda x: x[0])  # مرتب بر اساس آیدی، برای خروجی پایدار
+        return out
+
+    def clear(self, chat_id: int | None = None):
+        if chat_id is None:
+            self.data = {}
+        else:
+            self.data.pop(str(chat_id), None)
 
 
 # ───────────────────────────── فرمت خودکار ─────────────────────────────
@@ -253,6 +343,13 @@ HELP = (
     ".mirror allow <@یوزرنیم یا آیدی>  ← افزودن به لیست سفید\n"
     ".mirror deny <@یوزرنیم یا آیدی>  ← افزودن به لیست سیاه\n"
     ".mirror rm <@یوزرنیم یا آیدی>  ← حذف از هر دو لیست\n"
+    "\n"
+    "تگ (داخل گروه):\n"
+    ".tag  ← تگ همهٔ فرستنده‌های امروزِ گروه (پیام دستور حذف می‌شود)\n"
+    ".tag listen  ← از این لحظه هر پیامِ گروه ذخیره می‌شود\n"
+    ".tag('19:20')  ← فقط کسانی که از آن ساعت امروز پیام داده‌اند\n"
+    ".tag off / .tag clear / .tag list\n"
+    "\n"
     "نکته: مونواسپیس با بقیهٔ استایل‌ها ترکیب نمی‌شود (فقط نقل‌قول کنارش کار می‌کند)."
 )
 
@@ -266,12 +363,14 @@ def _names(d: dict) -> str:
 
 
 def render_panel(data: dict) -> str:
-    f, m = data["fmt"], data["mirror"]
+    f, m, t = data["fmt"], data["mirror"], data["tag"]
     styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
     mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
+    chats = "، ".join(str(c) for c in t["chats"]) or "—"
     return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
             f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
-            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{HELP}")
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n"
+            f"🏷️ ذخیرهٔ تگ: {_flag(t['on'])}\nگروه‌های در حال ذخیره: {chats}\n\n{HELP}")
 
 
 async def resolve_person(client, arg: str):
@@ -333,6 +432,106 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str) -> str:
     return HELP
 
 
+# ───────────────────────────── قابلیت تگ (.tag) ─────────────────────────────
+_TG_TIME = re.compile(r"^\(?(\d{1,2})[:.](\d{2})\)?$")
+
+
+def _today_start_ts() -> float:
+    """نیمه‌شب امروز به وقت تهران (UTC+3:30)."""
+    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
+    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _time_arg(arg: str):
+    """'19:20' یا ('19:20') → timestamp امروز؛ None یعنی نامعتبر."""
+    m = _TG_TIME.match(arg.strip())
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
+    return now.replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
+
+
+async def _delete_soon(client, chat_id: int, msg_id: int):
+    try:
+        await client.delete_messages(chat_id, msg_id)
+    except Exception as e:
+        log.warning("حذف پیام دستور ناموفق: %r", e)
+
+
+async def build_tag_message(client, chat, users) -> tuple[str, list]:
+    """متن + انتیتی‌های منشن قابل‌کلیک. users: [(uid, name, username), ...]"""
+    parts, ents, pos = [], [], 0
+    for i, (uid, name, uname) in enumerate(users[:TAG_MAX_USERS]):
+        if i:
+            parts.append("، ")
+            pos += len("، ")
+        parts.append(name)
+        ents.append(types.MessageEntityMentionName(pos, len(name),
+                    await client.get_input_entity(uid)))
+        pos += len(name)
+    return "".join(parts), ents
+
+
+async def handle_tag_command(client, store: Store, tstore: TagStore, event) -> str | None:
+    """دستور .tag داخل گروه. مقدار برگشتی = پاسخی که در Saved Messages فرستاده شود (None = فقط حذف)."""
+    chat = await event.get_chat()
+    chat_id = event.chat_id
+    text = (event.raw_text or "").strip()
+    arg = text[4:].strip()  # بعد از ".tag"
+    low = arg.lower()
+
+    if low == "off":
+        tstore.data.pop(str(chat_id), None)
+        store.data["tag"]["chats"].pop(str(chat_id), None)
+        await store.save()
+        await tstore.save()
+        return "✅ ذخیرهٔ تگ این گروه خاموش شد و لیستش پاک شد."
+
+    if low == "clear":
+        tstore.clear(chat_id)
+        await tstore.save()
+        return "✅ لیست ذخیره‌شدهٔ این گروه خالی شد."
+
+    if low == "list":
+        users = tstore.users(chat_id)
+        if not users:
+            return "لیست این گروه خالی است. با `.tag listen` شروع به ذخیره کن."
+        lines = [f"• {n}" + (f" (@{u})" if u else "") for _, n, u in users[:40]]
+        more = f"\n… و {len(users) - 40} نفر دیگر" if len(users) > 40 else ""
+        return f"🏷️ {len(users)} نفر ذخیره شده:\n" + "\n".join(lines) + more
+
+    if low == "listen":
+        store.data["tag"]["on"] = True
+        store.data["tag"]["chats"][str(chat_id)] = True
+        await store.save()
+        return "👂 گوش دادن به این گروه روشن شد؛ هر پیامی که بفرستند ذخیره می‌شود. با `.tag` تگشان کن یا `.tag off` خاموشش کن."
+
+    # تگ کردن: همهٔ امروز، یا از یک ساعت خاص
+    since = _today_start_ts()
+    if arg:
+        ts = _time_arg(arg)
+        if ts is None:
+            return "ساعت نامعتبر. نمونه: `.tag('19:20')`"
+        since = ts
+
+    users = tstore.users(chat_id, since=since)
+    if not users:
+        return "کسی در این بازه پیام نداده (یا لیست خالی است)."
+
+    msg_text, ents = await build_tag_message(client, chat, users)
+    try:
+        await client.send_message(chat, msg_text, formatting_entities=ents)
+    except errors.FloodWaitError as e:
+        return f"⏳ تلگرام موقتاً محدود کرده؛ {e.seconds} ثانیه بعد دوباره بزن."
+    except Exception as e:
+        log.warning("ارسال تگ ناموفق: %r", e)
+        return "ارسال تگ ناموفق بود؛ لاگ رندر را ببین."
+    return None
+
+
 # ───────────────────────────── بیدار نگه داشتن رندر ─────────────────────────────
 async def start_web():
     async def ok(_):
@@ -376,6 +575,10 @@ async def main():
     me = await client.get_me()
     store = Store(client)
     await store.load()
+    tstore = TagStore(client)
+    await tstore.load()
+    tstore.prune()
+    await tstore.save()
     mimic = Mimic(client, store, me.id)
 
     @client.on(events.NewMessage(outgoing=True))
@@ -385,6 +588,12 @@ async def main():
             try:
                 await client.edit_message("me", event.id, reply)  # دستور تبدیل به پاسخ می‌شود
             except Exception:
+                await client.send_message("me", reply)
+            return
+        if event.is_group and (event.raw_text or "").strip().startswith(".tag"):
+            await _delete_soon(client, event.chat_id, event.id)  # پیام دستور حذف می‌شود
+            reply = await handle_tag_command(client, store, tstore, event)
+            if reply:
                 await client.send_message("me", reply)
             return
         await format_outgoing(client, me.id, store, event.chat_id, event.message)
@@ -404,6 +613,15 @@ async def main():
     async def _in(event):
         if event.is_private:  # وقتی پیام فرستاد، تایپش تمام شده
             await mimic.stop(event.sender_id)
+        elif event.is_group and store.data["tag"]["on"] \
+                and str(event.chat_id) in store.data["tag"]["chats"]:
+            if event.sender_id and event.sender_id != me.id:
+                u = await event.get_sender()
+                name = " ".join(x for x in (getattr(u, "first_name", None),
+                                            getattr(u, "last_name", None)) if x) or "؟"
+                tstore.add(event.chat_id, event.sender_id, name,
+                           getattr(u, "username", "") or "")
+                await tstore.save()
 
     tasks = [asyncio.create_task(keep_alive())]
     log.info("سلف آماده است: %s", me.id)
