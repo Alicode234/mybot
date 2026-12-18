@@ -64,7 +64,7 @@ DEFAULTS = {
             "mono": False, "spoiler": False, "quote": True},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
     "tag": {"on": True, "size": 30, "max": 200},
-    "clock": {"on": False, "target": "bio", "base_bio": "", "base_last": ""},
+    "clock": {"on": False, "target": "bio", "base_bio": "", "base_last": "", "lead": 0},
 }
 ON = {"on", "1", "روشن", "true"}
 OFF = {"off", "0", "خاموش", "false"}
@@ -536,10 +536,13 @@ class Clock:
 
     def texts(self, now: datetime):
         c = self.store.data["clock"]
+        lead = int(c.get("lead", 0))
+        if lead and now.second + lead >= 60:  # چند ثانیه زودتر، ساعتِ دقیقهٔ بعد را بنویس
+            now = now + timedelta(seconds=lead)
         t, d = now.strftime("%H:%M"), jalali_str(now)
         bio = last = None
         if c["target"] in ("bio", "both"):
-            core = f"{t} | {d}"
+            core = f"⏰ {t} | 📅 {d}"
             base = (c["base_bio"] or "").strip()
             room = self.limit - len(core) - 3
             if base and room > 1:
@@ -577,8 +580,10 @@ class Clock:
     async def update_now(self):
         bio, last = self.texts(datetime.now(TZ))
         if (bio, last) != self.last:
+            t0 = time.monotonic()
             await self._apply(bio, last)
             self.last = (bio, last)
+            log.info("[clock] ثبت شد (%.1f ثانیه طول کشید)", time.monotonic() - t0)
 
     async def run(self):
         backoff = 5
@@ -587,7 +592,8 @@ class Clock:
                 if self.store.data["clock"]["on"]:
                     await self.update_now()
                 backoff = 5
-                await asyncio.sleep(60 - (time.time() % 60) + 0.3)  # ابتدای دقیقه، از روی ساعت دیواری
+                lead = int(self.store.data["clock"].get("lead", 0))
+                await asyncio.sleep((60 - lead - (time.time() % 60)) % 60 + 0.3)  # از روی ساعت دیواری
             except asyncio.CancelledError:
                 raise
             except errors.FloodWaitError as e:
@@ -617,6 +623,7 @@ HELP = (
     "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
     ".clock on|off  ← ساعت و تاریخ شمسی روی پروفایل (هر دقیقه)\n"
     ".clock target bio|name|both  ← روی بیو (ساعت+تاریخ) / روی فامیل (ساعت) / هر دو\n"
+    ".clock lead N  ← N ثانیه زودتر (۰ تا ۴۵) برای جبران تأخیر؛ پیش‌فرض ۰\n"
     ".clock base <متن>  ← متن ثابت بیو کنار ساعت | .clock base -  ← بدون متن ثابت\n"
     "نکته: مونواسپیس با بقیهٔ استایل‌ها ترکیب نمی‌شود (فقط نقل‌قول کنارش کار می‌کند)."
 )
@@ -644,7 +651,7 @@ def render_clock(data: dict) -> str:
     c = data["clock"]
     tgt = {"bio": "بیو", "name": "فامیل", "both": "بیو و فامیل"}[c["target"]]
     base = c["base_bio"] or "—"
-    return f"🕒 ساعت پروفایل: {_flag(c['on'])} | هدف: {tgt}\nمتن ثابت بیو: {base}"
+    return f"🕒 ساعت پروفایل: {_flag(c['on'])} | هدف: {tgt} | زودتر: {c.get('lead', 0)} ثانیه\nمتن ثابت بیو: {base}"
 
 
 def render_panel(data: dict, tags=None) -> str:
@@ -698,6 +705,11 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=Non
                     await clock.restore()
                 c["target"] = args[1]
                 if was_on:
+                    await clock.update_now()
+            elif len(args) == 2 and args[0] == "lead" and args[1].isdigit():
+                c["lead"] = max(0, min(45, int(args[1])))
+                clock.last = None
+                if c["on"]:
                     await clock.update_now()
             elif parts[1].lower() == "base" and len(parts) >= 3:
                 c["base_bio"] = "" if parts[2] == "-" else " ".join(parts[2:])[:clock.limit - 25]  # جا برای ساعت و تاریخ
