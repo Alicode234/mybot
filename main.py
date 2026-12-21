@@ -517,7 +517,9 @@ def jalali_str(dt: datetime) -> str:
     return f"{jy:04d}/{jm:02d}/{jd:02d}"
 
 
-_CLOCK_BIO_RE = re.compile(r"\s*\|?\s*⏰\s*\d{1,2}:\d{2}.*$", re.S)
+_CLOCK_BIO_RE = re.compile(
+    r"\s*\|?\s*(?:⏰\s*)?\d{1,2}:\d{2}\s*\|\s*(?:📅\s*)?\d{1,4}/\d{1,2}/\d{1,4}\s*$"  # بدون ایموجی یا با ایموجی قدیمی
+    r"|\s*\|?\s*⏰\s*\d{1,2}:\d{2}.*$", re.S)
 _CLOCK_NAME_RE = re.compile(r"\s*\d{1,2}:\d{2}\s*$")
 
 
@@ -545,7 +547,7 @@ class Clock:
         t, d = now.strftime("%H:%M"), jalali_str(now)
         bio = last = None
         if c["target"] in ("bio", "both"):
-            core = f"{t} | {d}"
+            core = f"{t} | {d}"  # مثلاً 12:58 | 1405/09/27 (بدون ایموجی)
             base = (c["base_bio"] or "").strip()
             room = self.limit - len(core) - 3
             if base and room > 1:
@@ -860,8 +862,12 @@ async def fetch_game(url: str, allow_private: bool = False):
                             continue
                         if r.status != 200 or (r.content_length or 0) > GAME_MAX_FILE:
                             return None
-                        body = await r.content.read(GAME_MAX_FILE + 1)
-                        return None if len(body) > GAME_MAX_FILE else (body, r.headers.get("Content-Type", "").lower())
+                        body = bytearray()
+                        async for chunk in r.content.iter_chunked(65536):  # read(n) فقط تکه‌ای از فایل را می‌دهد
+                            body += chunk
+                            if len(body) > GAME_MAX_FILE:
+                                return None
+                        return bytes(body), r.headers.get("Content-Type", "").lower()
                 except Exception:
                     return None
             return None
