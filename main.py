@@ -21,11 +21,14 @@
 import asyncio
 import copy
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
 import time
+import zipfile
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -542,7 +545,7 @@ class Clock:
         t, d = now.strftime("%H:%M"), jalali_str(now)
         bio = last = None
         if c["target"] in ("bio", "both"):
-            core = f"{t} | {d}"
+            core = f"⏰ {t} | 📅 {d}"
             base = (c["base_bio"] or "").strip()
             room = self.limit - len(core) - 3
             if base and room > 1:
@@ -621,6 +624,7 @@ HELP = (
     ".tags  ← لیست‌های ذخیره‌شدهٔ تگ | .tags on|off | .tags size N | .tags max N\n"
     ".tags rm <آیدی گروه>  ← حذف لیست یک گروه | .tags clear  ← حذف همه\n"
     "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
+    ".game <لینک بازی>  ← فایل‌های بازی (html/js/css/...) را می‌گیرد و zip می‌کند و همین‌جا می‌فرستد\n"
     ".clock on|off  ← ساعت و تاریخ شمسی روی پروفایل (هر دقیقه)\n"
     ".clock target bio|name|both  ← روی بیو (ساعت+تاریخ) / روی فامیل (ساعت) / هر دو\n"
     ".clock lead N  ← N ثانیه زودتر (۰ تا ۴۵) برای جبران تأخیر؛ پیش‌فرض ۰\n"
@@ -784,6 +788,150 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=Non
     return HELP
 
 
+
+# ───────────────────────────── دانلود فایل‌های بازی (.game) ─────────────────────────────
+GAME_MAX_FILES = 250
+GAME_MAX_TOTAL = 60 * 1024 * 1024
+GAME_MAX_FILE = 25 * 1024 * 1024
+GAME_DEADLINE = 120  # ثانیه
+GAME_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+_EXT = "png|jpe?g|gif|svg|webp|ico|mp3|ogg|wav|m4a|json|js|css|woff2?|ttf|otf|atlas|txt|xml|bin|wasm|html?|glb|gltf|mp4|webm"
+_REF_RE = re.compile(r"""["'`(]([^"'`()\s<>\\]{2,300}?\.(?:%s))(?:\?[^"'`()\s<>\\]*)?["'`)]""" % _EXT, re.I)
+_HTML_RE = re.compile(r"""(?:src|href|data-src|poster)\s*=\s*["']([^"']+)["']""", re.I)
+_CSS_RE = re.compile(r"""url\(\s*["']?([^"')\s]+)["']?\s*\)|@import\s+["']([^"']+)["']""", re.I)
+_TEXT_EXT = (".js", ".css", ".html", ".htm", ".json", ".atlas", ".txt", ".xml")
+
+
+def _local_path(url: str) -> str:
+    sp = urlsplit(url)
+    parts = [x for x in unquote(sp.path).split("/") if x not in ("", ".", "..")]
+    name = "/".join(parts) if parts and not sp.path.endswith("/") else "/".join(parts + ["index.html"])
+    return f"{sp.hostname}/{name}"
+
+
+def _refs(url: str, body: bytes, ctype: str):
+    low = url.lower().split("?")[0]
+    if len(body) > 3 * 1024 * 1024 or not (any(low.endswith(e) for e in _TEXT_EXT) or "text" in ctype
+                                           or "json" in ctype or "javascript" in ctype):
+        return []
+    text = body.decode("utf-8", "ignore")
+    out = []
+    if low.endswith((".html", ".htm")) or "html" in ctype or low.endswith("/"):
+        out += _HTML_RE.findall(text)
+    if low.endswith(".css") or "css" in ctype:
+        out += [a or b for a, b in _CSS_RE.findall(text)]
+    out += _REF_RE.findall(text)
+    return [r for r in out if not r.startswith(("data:", "javascript:", "#", "mailto:", "blob:"))]
+
+
+async def fetch_game(url: str, allow_private: bool = False):
+    """صفحهٔ بازی + اسکریپت/استایل/تصویر/صدا و ... را (بدون fragment/query) می‌گیرد و zip می‌سازد."""
+    sp = urlsplit(url.strip())
+    if sp.scheme not in ("https", "http") or not sp.hostname or (sp.scheme == "http" and not allow_private):
+        raise ValueError("لینک باید https باشد.")
+    base = urlunsplit((sp.scheme, sp.netloc, sp.path or "/", "", ""))  # hash و query (توکن‌ها) حذف می‌شوند
+    cache, files, failed, misses = {}, {}, [], 0
+    deadline = time.monotonic() + GAME_DEADLINE
+    sem = asyncio.Semaphore(6)
+    total = 0
+
+    async def public(host):
+        if allow_private:
+            return True
+        if host not in cache:
+            try:
+                infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+                cache[host] = all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+            except Exception:
+                cache[host] = False
+        return cache[host]
+
+    async def get(session, u):
+        async with sem:
+            for _ in range(4):
+                p = urlsplit(u)
+                if p.scheme not in ("https", "http") or not p.hostname or not await public(p.hostname):
+                    return None
+                try:
+                    async with session.get(u, allow_redirects=False) as r:
+                        loc = r.headers.get("Location")
+                        if r.status in (301, 302, 303, 307, 308) and loc:
+                            u = urljoin(u, loc)
+                            continue
+                        if r.status != 200 or (r.content_length or 0) > GAME_MAX_FILE:
+                            return None
+                        body = await r.content.read(GAME_MAX_FILE + 1)
+                        return None if len(body) > GAME_MAX_FILE else (body, r.headers.get("Content-Type", "").lower())
+                except Exception:
+                    return None
+            return None
+
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": GAME_UA}) as session:
+        level, seen = [(base, 0)], {base}
+        while level and len(files) < GAME_MAX_FILES and time.monotonic() < deadline:
+            results = await asyncio.gather(*[get(session, u) for u, _ in level])
+            nxt = []
+            for (u, d), res in zip(level, results):
+                if res is None:
+                    if d <= 1:
+                        failed.append(u)
+                    else:
+                        misses += 1
+                    continue
+                body, ctype = res
+                if total + len(body) > GAME_MAX_TOTAL or len(files) >= GAME_MAX_FILES:
+                    continue
+                files[u], total = body, total + len(body)
+                if d >= 3:
+                    continue
+                host = urlsplit(u).hostname
+                for ref in _refs(u, body, ctype):
+                    for cand in {urljoin(u, ref), urljoin(base, ref)}:
+                        cand = urlunsplit(urlsplit(cand)._replace(fragment="", query=""))
+                        if cand in seen or urlsplit(cand).scheme not in ("https", "http"):
+                            continue
+                        if d > 0 and urlsplit(cand).hostname != host:
+                            continue  # اسکریپت‌های بیرونی فقط وقتی مستقیم در HTML بیایند
+                        seen.add(cand)
+                        nxt.append((cand, d + 1))
+            level = nxt
+    if base not in files:
+        raise ValueError("صفحهٔ اصلی بازی دانلود نشد (آدرس اشتباه، 404، یا سرور اجازه نداد).")
+
+    def build() -> bytes:
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as z:
+            names = []
+            for u, body in files.items():
+                n = _local_path(u)
+                names.append(n)
+                z.writestr(n, body)
+            z.writestr("_manifest.txt", "فایل‌های دانلودشده:\n" + "\n".join(names) +
+                       "\n\nدانلود نشد (احتمالاً 404 یا خارج از دامنه):\n" + "\n".join(failed) + "\n")
+        return bio.getvalue()
+
+    data = await asyncio.to_thread(build)
+    return data, {"files": len(files), "bytes": total, "failed": len(failed), "misses": misses,
+                  "host": urlsplit(base).hostname}
+
+
+async def run_game(client, home, status_id: int, url: str):
+    try:
+        data, st = await fetch_game(url)
+        bio = io.BytesIO(data)
+        bio.name = f"game_{st['host']}.zip"
+        await client.send_file(home, bio, force_document=True,
+                               caption=f"🎮 {st['host']} — {st['files']} فایل، {st['bytes'] / 1048576:.1f} مگابایت")
+        msg = f"✅ تمام شد: {st['files']} فایل (دانلودنشده: {st['failed']})"
+    except Exception as e:
+        log.warning("[game] ناموفق: %r", e)
+        msg = f"⚠️ دانلود بازی ناموفق: {e}"
+    try:
+        await client.edit_message(home, status_id, msg)
+    except Exception:
+        pass
+
 # ───────────────────────────── بیدار نگه داشتن رندر ─────────────────────────────
 async def start_web():
     async def ok(_):
@@ -862,6 +1010,15 @@ async def main():
                 await client.edit_message(event.chat_id, event.id, f"🆔 {event.chat_id}")
             except Exception:
                 pass
+            return
+        if event.chat_id == home_id and event.raw_text.lower().startswith(".game"):
+            parts = event.raw_text.split(None, 1)
+            if len(parts) < 2:
+                await client.edit_message(home, event.id, "استفاده: .game <لینک بازی>")
+                return
+            # پیام را فوراً ویرایش می‌کنیم تا لینک (که توکن امتیاز دارد) در گروه نماند
+            await client.edit_message(home, event.id, "⏳ در حال دانلود فایل‌های بازی...")
+            asyncio.create_task(run_game(client, home, event.id, parts[1].strip()))
             return
         if event.chat_id == home_id and event.raw_text.startswith("."):
             reply = await handle_command(client, store, mimic, event.raw_text, tags, clock)
