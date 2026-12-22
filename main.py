@@ -854,6 +854,8 @@ def render_font(data: dict, listing: bool = False) -> str:
     f = data["font"]
     cur = STYLE_TITLES.get(f["en"], "—")
     head = f"🔤 فونت انگلیسی: {_flag(f['on'])} | استایل: {cur}"
+    if f["on"] and f["en"] not in STYLE_MAPS:
+        head += "\n⚠️ خودکار روشن است ولی استایلی انتخاب نشده؛ با «.font en <استایل>» انتخاب کن."
     if not listing:
         return head
     sample = "Kernary Abc 123"
