@@ -67,6 +67,7 @@ DEFAULTS = {
             "mono": False, "spoiler": False, "quote": True},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
     "tag": {"on": True, "size": 30, "max": 200},
+    "font": {"on": False, "en": "off"},
     "clock": {"on": False, "target": "bio", "base_bio": "", "base_last": "", "lead": 0},
 }
 ON = {"on", "1", "روشن", "true"}
@@ -148,9 +149,6 @@ def build_entities(text: str, fmt: dict, existing):
 
 
 async def format_outgoing(client, my_id: int, store: Store, chat_id: int, msg):
-    fmt = store.data["fmt"]
-    if not fmt["on"] or not any(fmt[k] for k in FMT_KEYS):
-        return
     if chat_id == my_id:  # محل پنل (Saved Messages یا گروه ذخیره‌سازی)؛ دست نمی‌زنیم
         return
     text = msg.raw_text
@@ -159,11 +157,14 @@ async def format_outgoing(client, my_id: int, store: Store, chat_id: int, msg):
     existing = msg.entities or []
     if any(isinstance(e, _USER_FORMAT_ENTITIES) for e in existing):
         return  # خودت فرمت داده‌ای
-    ents = build_entities(text, fmt, existing)
+    plan = plan_edit(text, existing, store.data)  # فونت + فرمت در یک ویرایش
+    if plan is None:
+        return
+    text2, ents = plan
     for attempt in range(2):
         try:
             await client.edit_message(
-                chat_id, msg.id, text, formatting_entities=ents,
+                chat_id, msg.id, text2, formatting_entities=ents,
                 link_preview=isinstance(msg.media, types.MessageMediaWebPage))
             return
         except errors.FloodWaitError as e:
@@ -171,9 +172,151 @@ async def format_outgoing(client, my_id: int, store: Store, chat_id: int, msg):
         except errors.MessageNotModifiedError:
             return
         except Exception as e:
-            log.warning("فرمت پیام ناموفق: %r", e)
+            log.warning("ویرایش پیام ناموفق: %r", e)
             return
 
+
+# ───────────────────────────── فونت انگلیسی (یونیکد) ─────────────────────────────
+import string as _string
+
+_UP, _LO, _DG = _string.ascii_uppercase, _string.ascii_lowercase, _string.digits
+
+
+def _seq(start: int, n: int):
+    return [chr(start + i) for i in range(n)]
+
+
+def _mk(up=None, lo=None, dg=None, up_over=None, lo_over=None, caps_for_lower=False):
+    d = {}
+    if up:
+        d.update(zip(_UP, _seq(up, 26)))
+    if lo:
+        d.update(zip(_LO, _seq(lo, 26)))
+    if dg:
+        d.update(zip(_DG, _seq(dg, 10)))
+    d.update(up_over or {})
+    d.update(lo_over or {})
+    if caps_for_lower:  # استایل‌هایی که فقط حروف بزرگ دارند (مربع، قاب)
+        d.update({l: d[u] for l, u in zip(_LO, _UP)})
+    return d
+
+
+_SCRIPT_UP = {"B": "ℬ", "E": "ℰ", "F": "ℱ", "H": "ℋ", "I": "ℐ", "L": "ℒ", "M": "ℳ", "R": "ℛ"}
+_SCRIPT_LO = {"e": "ℯ", "g": "ℊ", "o": "ℴ"}
+_DOUBLE_UP = {"C": "ℂ", "H": "ℍ", "N": "ℕ", "P": "ℙ", "Q": "ℚ", "R": "ℝ", "Z": "ℤ"}
+_SMALLCAPS = dict(zip(_LO, "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ"))
+_SMALLCAPS.update({u: _SMALLCAPS[l] for u, l in zip(_UP, _LO)})
+_TINY_LO = dict(zip(_LO, "ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖᑫʳˢᵗᵘᵛʷˣʸᶻ"))
+_TINY_UP = dict(zip(_UP, "ᴬᴮᶜᴰᴱᶠᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᑫᴿˢᵀᵁⱽᵂˣʸᶻ"))
+_TINY_DG = dict(zip(_DG, "⁰¹²³⁴⁵⁶⁷⁸⁹"))
+_BUBBLE_DG = dict(zip(_DG, "⓪①②③④⑤⑥⑦⑧⑨"))
+_FULL = _mk(0xFF21, 0xFF41, 0xFF10)
+
+STYLE_MAPS = {
+    "boldsans": _mk(0x1D5D4, 0x1D5EE, 0x1D7EC),
+    "boldscript": _mk(0x1D4D0, 0x1D4EA),
+    "smallcaps": _SMALLCAPS,
+    "cursive": _mk(0x1D49C, 0x1D4B6, None, _SCRIPT_UP, _SCRIPT_LO),
+    "gothic": _mk(0x1D56C, 0x1D586),
+    "fullwidth": _FULL,
+    "spaced": {},  # ویژه (پایین)
+    "bubbles": {**_mk(0x24B6, 0x24D0), **_BUBBLE_DG},
+    "darksquare": _mk(0x1F170, None, None, None, None, caps_for_lower=True),
+    "tinytop": {**_TINY_LO, **_TINY_UP, **_TINY_DG},
+    "double": _mk(0x1D538, 0x1D552, 0x1D7D8, _DOUBLE_UP),
+}
+STYLE_ORDER = list(STYLE_MAPS)
+STYLE_TITLES = {"boldsans": "bold sans", "boldscript": "bold script", "smallcaps": "small caps",
+                "cursive": "cursive", "gothic": "gothic bold", "fullwidth": "full width", "spaced": "spaced",
+                "bubbles": "bubbles", "darksquare": "dark square", "tinytop": "tiny top",
+                "double": "double struck"}
+_STYLE_ALIASES = {"sansbold": "boldsans", "bs": "boldsans", "bscript": "boldscript", "sc": "smallcaps",
+                  "script": "cursive", "gothicbold": "gothic", "fraktur": "gothic", "wide": "fullwidth",
+                  "full": "fullwidth", "circled": "bubbles", "bubble": "bubbles", "dark": "darksquare",
+                  "darksquares": "darksquare", "tiny": "tinytop", "superscript": "tinytop", "ds": "double",
+                  "doublestruck": "double", "doublestrike": "double"}
+
+
+def resolve_style(name: str, allow_index: bool = False):
+    key = re.sub(r"[\s_\-]+", "", (name or "").lower())
+    if allow_index and key.isdigit() and 1 <= int(key) <= len(STYLE_ORDER):
+        return STYLE_ORDER[int(key) - 1]
+    key = _STYLE_ALIASES.get(key, key)
+    return key if key in STYLE_MAPS else None
+
+
+def style_char(style: str, ch: str, nxt: str) -> str:
+    if style == "spaced":
+        return ch + (" " if nxt and ch.isascii() and ch.isalnum() else "")
+    return STYLE_MAPS[style].get(ch, ch)
+
+
+def apply_style(style: str, text: str) -> str:
+    return "".join(style_char(style, c, text[i + 1] if i + 1 < len(text) else "") for i, c in enumerate(text))
+
+
+_TOKEN_RE = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|@\w{3,}|#\w+|(?<!\S)/\w+", re.U)
+_PROTECT_ENTITIES = (
+    types.MessageEntityUrl, types.MessageEntityMention, types.MessageEntityHashtag,
+    types.MessageEntityCashtag, types.MessageEntityBotCommand, types.MessageEntityEmail,
+    types.MessageEntityPhone, types.MessageEntityBankCard, types.MessageEntityMentionName,
+    types.InputMessageEntityMentionName, types.MessageEntityCustomEmoji,
+    types.MessageEntityCode, types.MessageEntityPre,
+)
+
+
+def restyle(text: str, entities, style: str):
+    """حروف انگلیسی را با استایل عوض می‌کند؛ لینک/منشن/هشتگ/کد دست نمی‌خورد و entityها جابه‌جا می‌شوند."""
+    n = len(text)
+    old, c = [0] * (n + 1), 0
+    for i, ch in enumerate(text):
+        old[i] = c
+        c += 2 if ord(ch) > 0xFFFF else 1
+    old[n] = c
+    at = {o: i for i, o in enumerate(old)}
+    prot = [False] * n
+    for e in entities or []:
+        if isinstance(e, _PROTECT_ENTITIES):
+            a, b = at.get(e.offset), at.get(e.offset + e.length)
+            if a is not None and b is not None:
+                for k in range(a, b):
+                    prot[k] = True
+    for m in _TOKEN_RE.finditer(text):
+        for k in range(*m.span()):
+            prot[k] = True
+    out, new, cur = [], [0] * (n + 1), 0
+    for i, ch in enumerate(text):
+        new[i] = cur
+        piece = ch if prot[i] else style_char(style, ch, text[i + 1] if i + 1 < n else "")
+        out.append(piece)
+        cur += utf16_len(piece)
+    new[n] = cur
+    res = []
+    for e in entities or []:
+        a, b = at.get(e.offset), at.get(e.offset + e.length)
+        if a is None or b is None:
+            continue
+        e2 = copy.copy(e)
+        e2.offset, e2.length = new[a], new[b] - new[a]
+        if e2.length > 0:
+            res.append(e2)
+    return "".join(out), res
+
+
+def plan_edit(text: str, existing, data: dict, style=None):
+    """متن و entityهای نهایی (فونت + فرمت)، یا None اگر چیزی عوض نمی‌شود."""
+    fmt, font = data["fmt"], data["font"]
+    use_fmt = fmt["on"] and any(fmt[k] for k in FMT_KEYS)
+    if style is None and font["on"] and font["en"] in STYLE_MAPS and not text.startswith(("/", ".")):
+        style = font["en"]
+    text2, ents = text, list(existing or [])
+    if style and not (use_fmt and fmt["mono"]):
+        text2, ents = restyle(text, existing, style)
+    if use_fmt:
+        ents = build_entities(text2, fmt, ents)
+    if text2 == text and not use_fmt:
+        return None
+    return text2, ents
 
 # ───────────────────────────── تقلید فعالیت ─────────────────────────────
 _PROGRESS = (types.SendMessageUploadAudioAction, types.SendMessageUploadVideoAction,
@@ -612,6 +755,51 @@ class Clock:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 120)
 
+
+F_RE = re.compile(r"^\.f(?:\s+(.*))?$", re.S | re.I)
+
+
+def split_style(raw: str, start: int):
+    """از متن بعد از «.f» استایل (یک یا دو کلمه) را جدا می‌کند؛ خروجی: (استایل|None, شروع متن)"""
+    rest = raw[start:]
+    m = re.match(r"\s*(\S+)\s+(\S+)(\s+|$)", rest)
+    if m and resolve_style(m.group(1) + m.group(2)):
+        return resolve_style(m.group(1) + m.group(2)), start + m.end()
+    m = re.match(r"\s*(\S+)(\s+|$)", rest)
+    if m and resolve_style(m.group(1)):
+        return resolve_style(m.group(1)), start + m.end()
+    return None, start + (len(rest) - len(rest.lstrip()))
+
+
+async def handle_f(client, home, store: Store, event, mf):
+    raw = event.raw_text
+    start = mf.start(1) if mf.group(1) is not None else len(raw)
+    style, tstart = split_style(raw, start)
+    text = raw[tstart:]
+    if not text.strip():
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        await client.send_message(home, "استفاده: .f <متن>  یا  .f <استایل> <متن>  (لیست استایل‌ها: .font list)")
+        return
+    prefix = utf16_len(raw[:tstart])
+    shifted = []
+    for e in event.message.entities or []:
+        if e.offset >= prefix:
+            e2 = copy.copy(e)
+            e2.offset -= prefix
+            shifted.append(e2)
+    font = store.data["font"]
+    style = style or (font["en"] if font["en"] in STYLE_MAPS else "boldsans")
+    plan = plan_edit(text, shifted, store.data, style=style)
+    text2, ents = plan if plan else (text, shifted)
+    try:
+        await client.edit_message(event.chat_id, event.id, text2, formatting_entities=ents or None)
+    except Exception as e:
+        log.warning("[font] ویرایش ناموفق: %r", e)
+        await client.send_message(home, f"⚠️ تبدیل فونت ناموفق بود: {e!r}")
+
 # ───────────────────────────── پنل (Saved Messages) ─────────────────────────────
 HELP = (
     "دستورها (فقط داخل محل پنل: گروه ذخیره‌سازی یا Saved Messages):\n"
@@ -627,6 +815,8 @@ HELP = (
     ".tags rm <آیدی گروه>  ← حذف لیست یک گروه | .tags clear  ← حذف همه\n"
     "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
     ".game <لینک بازی>  ← فایل‌های بازی (html/js/css/...) را می‌گیرد و zip می‌کند و همین‌جا می‌فرستد\n"
+    ".font list | .font on|off | .font en <استایل|off>  ← فونت انگلیسی (روی همهٔ پیام‌های خروجی)\n"
+    ".f <متن> | .f <استایل> <متن>  ← تبدیل همان یک پیام (در هر چتی)\n"
     ".clock on|off  ← ساعت و تاریخ شمسی روی پروفایل (هر دقیقه)\n"
     ".clock target bio|name|both  ← روی بیو (ساعت+تاریخ) / روی فامیل (ساعت) / هر دو\n"
     ".clock lead N  ← N ثانیه زودتر (۰ تا ۴۵) برای جبران تأخیر؛ پیش‌فرض ۰\n"
@@ -660,13 +850,24 @@ def render_clock(data: dict) -> str:
     return f"🕒 ساعت پروفایل: {_flag(c['on'])} | هدف: {tgt} | زودتر: {c.get('lead', 0)} ثانیه\nمتن ثابت بیو: {base}"
 
 
+def render_font(data: dict, listing: bool = False) -> str:
+    f = data["font"]
+    cur = STYLE_TITLES.get(f["en"], "—")
+    head = f"🔤 فونت انگلیسی: {_flag(f['on'])} | استایل: {cur}"
+    if not listing:
+        return head
+    sample = "Kernary Abc 123"
+    rows = [f"{i}. {STYLE_TITLES[k]}: {apply_style(k, sample)}" for i, k in enumerate(STYLE_ORDER, 1)]
+    return head + "\n" + "\n".join(rows)
+
+
 def render_panel(data: dict, tags=None) -> str:
     f, m = data["fmt"], data["mirror"]
     styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
     mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
     return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
             f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
-            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{render_clock(data)}\n\n{HELP}")
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{render_clock(data)}\n\n{render_font(data)}\n\n{HELP}")
 
 
 async def resolve_person(client, arg: str):
@@ -689,6 +890,26 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=Non
     args = [p.lower() for p in parts[1:]]
     data = store.data
     if cmd in (".panel", ".help"):
+        return render_panel(data, tags)
+
+    if cmd == ".font":
+        f = data["font"]
+        if not args or args == ["list"]:
+            return render_font(data, listing=True)
+        if len(args) == 1 and args[0] in ON | OFF:
+            f["on"] = args[0] in ON
+        elif args[0] == "en" and len(args) >= 2:
+            val = " ".join(args[1:])
+            if val in OFF:
+                f["en"] = "off"
+            else:
+                sid = resolve_style(val, allow_index=True)
+                if not sid:
+                    return "استایل نامعتبر.\n\n" + render_font(data, listing=True)
+                f["en"] = sid
+        else:
+            return HELP
+        await store.save()
         return render_panel(data, tags)
 
     if cmd == ".clock" and clock is not None:
@@ -1016,6 +1237,10 @@ async def main():
                 await client.edit_message(event.chat_id, event.id, f"🆔 {event.chat_id}")
             except Exception:
                 pass
+            return
+        mf = F_RE.match(event.raw_text)
+        if mf:  # .f در هر چتی کار می‌کند
+            await handle_f(client, home, store, event, mf)
             return
         if event.chat_id == home_id and event.raw_text.lower().startswith(".game"):
             parts = event.raw_text.split(None, 1)
