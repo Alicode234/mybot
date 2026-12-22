@@ -64,10 +64,9 @@ FMT_ALIAS = {"b": "bold", "i": "italic", "u": "underline", "s": "strike", "m": "
              "sp": "spoiler", "q": "quote"}
 DEFAULTS = {
     "fmt": {"on": False, "bold": False, "italic": False, "underline": False, "strike": False,
-            "mono": False, "spoiler": False, "quote": True},
+            "mono": False, "spoiler": False, "quote": True, "font": "off"},
     "mirror": {"on": False, "mode": "all", "allow": {}, "deny": {}},
     "tag": {"on": True, "size": 30, "max": 200},
-    "font": {"on": False, "en": "off"},
     "clock": {"on": False, "target": "bio", "base_bio": "", "base_last": "", "lead": 0},
 }
 ON = {"on", "1", "روشن", "true"}
@@ -95,7 +94,11 @@ class Store:
         async for m in self.client.iter_messages(self.home, search=CFG_TAG, limit=10):
             if m.out and (m.raw_text or "").startswith(CFG_TAG):
                 try:
-                    merge(self.data, json.loads(m.raw_text[len(CFG_TAG):].strip()))
+                    stored = json.loads(m.raw_text[len(CFG_TAG):].strip())
+                    merge(self.data, stored)
+                    old_font = (stored.get("font") or {}).get("en")
+                    if self.data["fmt"]["font"] == "off" and old_font in STYLE_MAPS:
+                        self.data["fmt"]["font"] = old_font  # مهاجرت از تنظیم قدیمیِ جدا
                     self.msg_id = m.id
                     log.info("تنظیمات از Saved Messages خوانده شد")
                     return
@@ -305,10 +308,10 @@ def restyle(text: str, entities, style: str):
 
 def plan_edit(text: str, existing, data: dict, style=None):
     """متن و entityهای نهایی (فونت + فرمت)، یا None اگر چیزی عوض نمی‌شود."""
-    fmt, font = data["fmt"], data["font"]
+    fmt = data["fmt"]
     use_fmt = fmt["on"] and any(fmt[k] for k in FMT_KEYS)
-    if style is None and font["on"] and font["en"] in STYLE_MAPS and not text.startswith(("/", ".")):
-        style = font["en"]
+    if style is None and fmt["on"] and fmt["font"] in STYLE_MAPS and not text.startswith(("/", ".")):
+        style = fmt["font"]  # فونت بخشی از فرمت خودکار است و با «.fmt on» فعال می‌شود
     text2, ents = text, list(existing or [])
     if style and not (use_fmt and fmt["mono"]):
         text2, ents = restyle(text, existing, style)
@@ -790,8 +793,8 @@ async def handle_f(client, home, store: Store, event, mf):
             e2 = copy.copy(e)
             e2.offset -= prefix
             shifted.append(e2)
-    font = store.data["font"]
-    style = style or (font["en"] if font["en"] in STYLE_MAPS else "boldsans")
+    cur = store.data["fmt"]["font"]
+    style = style or (cur if cur in STYLE_MAPS else "boldsans")
     plan = plan_edit(text, shifted, store.data, style=style)
     text2, ents = plan if plan else (text, shifted)
     try:
@@ -815,7 +818,7 @@ HELP = (
     ".tags rm <آیدی گروه>  ← حذف لیست یک گروه | .tags clear  ← حذف همه\n"
     "داخل گروه: .tag | .tag(listen) | .tag(stop) | .tag(all) | .tag('19:20') | .tag متن\n"
     ".game <لینک بازی>  ← فایل‌های بازی (html/js/css/...) را می‌گیرد و zip می‌کند و همین‌جا می‌فرستد\n"
-    ".font list | .font on|off | .font en <استایل|off>  ← فونت انگلیسی (روی همهٔ پیام‌های خروجی)\n"
+    ".fmt font <استایل|off>  ← فونت انگلیسی؛ بخشی از فرمت خودکار (با .fmt on کار می‌کند) | .font list ← لیست استایل‌ها\n"
     ".f <متن> | .f <استایل> <متن>  ← تبدیل همان یک پیام (در هر چتی)\n"
     ".clock on|off  ← ساعت و تاریخ شمسی روی پروفایل (هر دقیقه)\n"
     ".clock target bio|name|both  ← روی بیو (ساعت+تاریخ) / روی فامیل (ساعت) / هر دو\n"
@@ -851,11 +854,8 @@ def render_clock(data: dict) -> str:
 
 
 def render_font(data: dict, listing: bool = False) -> str:
-    f = data["font"]
-    cur = STYLE_TITLES.get(f["en"], "—")
-    head = f"🔤 فونت انگلیسی: {_flag(f['on'])} | استایل: {cur}"
-    if f["on"] and f["en"] not in STYLE_MAPS:
-        head += "\n⚠️ خودکار روشن است ولی استایلی انتخاب نشده؛ با «.font en <استایل>» انتخاب کن."
+    cur = STYLE_TITLES.get(data["fmt"]["font"], "خاموش")
+    head = f"🔤 فونت انگلیسی (بخشی از فرمت): {cur}"
     if not listing:
         return head
     sample = "Kernary Abc 123"
@@ -867,9 +867,9 @@ def render_panel(data: dict, tags=None) -> str:
     f, m = data["fmt"], data["mirror"]
     styles = "  ".join(f"{FMT_FA[k]} {_flag(f[k])}" for k in FMT_KEYS)
     mode = "همه به‌جز لیست سیاه" if m["mode"] == "all" else "فقط لیست سفید"
-    return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n\n"
+    return (f"⚙️ پنل سلف\n\n🎨 فرمت خودکار: {_flag(f['on'])}\n{styles}\n{render_font(data)}\n\n"
             f"🪞 تقلید فعالیت: {_flag(m['on'])}\nحالت: {mode}\n"
-            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{render_clock(data)}\n\n{render_font(data)}\n\n{HELP}")
+            f"سفید: {_names(m['allow'])}\nسیاه: {_names(m['deny'])}\n\n{render_tags(data, tags)}\n\n{render_clock(data)}\n\n{HELP}")
 
 
 async def resolve_person(client, arg: str):
@@ -895,24 +895,11 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=Non
         return render_panel(data, tags)
 
     if cmd == ".font":
-        f = data["font"]
         if not args or args == ["list"]:
             return render_font(data, listing=True)
-        if len(args) == 1 and args[0] in ON | OFF:
-            f["on"] = args[0] in ON
-        elif args[0] == "en" and len(args) >= 2:
-            val = " ".join(args[1:])
-            if val in OFF:
-                f["en"] = "off"
-            else:
-                sid = resolve_style(val, allow_index=True)
-                if not sid:
-                    return "استایل نامعتبر.\n\n" + render_font(data, listing=True)
-                f["en"] = sid
-        else:
-            return HELP
-        await store.save()
-        return render_panel(data, tags)
+        if args[0] == "en" and len(args) >= 2:  # میان‌بر: همان «.fmt font <استایل>»
+            return await handle_command(client, store, mimic, ".fmt font " + " ".join(parts[2:]), tags, clock)
+        return "فونت حالا بخشی از فرمت خودکار است: «.fmt on» و «.fmt font <استایل|off>».\n\n" + render_font(data, listing=True)
 
     if cmd == ".clock" and clock is not None:
         c = data["clock"]
@@ -977,6 +964,20 @@ async def handle_command(client, store: Store, mimic: Mimic, text: str, tags=Non
         return render_panel(data, tags)
 
     if cmd == ".fmt":
+        if args and args[0] == "font":
+            if len(args) == 1 or args[1] == "list":
+                return render_font(data, listing=True)
+            val = " ".join(args[1:])
+            if val in OFF:
+                data["fmt"]["font"] = "off"
+            else:
+                sid = resolve_style(val, allow_index=True)
+                if not sid:
+                    return "استایل نامعتبر.\n\n" + render_font(data, listing=True)
+                data["fmt"]["font"] = sid
+            await store.save()
+            warn = "" if data["fmt"]["on"] else "\n\n⚠️ فرمت خودکار خاموش است؛ با «.fmt on» روشنش کن تا فونت روی پیام‌ها اعمال شود."
+            return render_panel(data, tags) + warn
         if len(args) == 1 and args[0] in ON | OFF:
             data["fmt"]["on"] = args[0] in ON
         elif len(args) == 2 and args[1] in ON | OFF:
