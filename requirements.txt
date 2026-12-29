@@ -1,2 +1,2 @@
-maxrubika
+telethon
 aiohttp
